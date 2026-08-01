@@ -45,7 +45,7 @@ already wired up.)_
                 │   │ 3. ZSET (live leaderboards) │
                 │   │ 4. Rate limits              │
                 │   │ 5. Cache (hints)            │
-                │   │ 6. Metrics (Phase 7)        │
+                │   │ 6. Metrics                  │
                 │   └──────┬─────────────────────┘
                 │          │ consume jobs
                 │          ▼
@@ -95,7 +95,7 @@ for the full reasoning and the alternative that was rejected.
   root + tmpfs scratch, non-root, worker-enforced wall-clock timeout. Never weakened for
   convenience, including in CI.
 - **Redis's six jobs, kept distinct** (§7) — queue, pub/sub, leaderboards, rate limits, cache,
-  and (as of Phase 7) metrics. Each is a separate interview answer, not one blob of "Redis does
+  and metrics. Each is a separate interview answer, not one blob of "Redis does
   stuff."
 - **Push for speed, pull for correctness** (§8) — every socket event is a "go refetch" nudge; the
   REST response is always the source of truth. A dropped WebSocket message never corrupts state.

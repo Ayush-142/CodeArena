@@ -213,7 +213,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.production exec api no
 ```
 
 Expect ~10 lines of `seeded ...` output ending with the two demo contests. Safe to re-run —
-idempotent (see ARCHITECTURE.md §14 / the seed script's own comments).
+idempotent (see the seed script's own comments).
 
 ---
 
@@ -262,7 +262,7 @@ Then, from your own machine's browser (the real public path):
 
 ```bash
 # Shifts the seeded live-demo contest to "starts in 2 minutes", wipes prior bot data, re-hides
-# its problems (see ARCHITECTURE.md §14 / reset-demo-contest.ts's own comments).
+# its problems (see reset-demo-contest.ts's own comments).
 docker compose -f docker-compose.prod.yml --env-file .env.production exec api node api/dist/scripts/reset-demo-contest.js
 
 # Drives it live — real bot registrations, real submissions, real judging. BASE_URL defaults to
