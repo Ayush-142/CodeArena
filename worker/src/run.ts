@@ -3,9 +3,8 @@ import { compileCode, RunSandbox } from './sandbox.js';
 import type { RunSampleResult, RunSampleVerdict } from './runStore.js';
 import { compareOutput } from './compare.js';
 
-// Post-hoc string slice on the already-captured stdout — not a change to sandbox.ts's
-// capture behavior, so real judging's (separately pre-existing) unbounded capture is
-// untouched. See ARCHITECTURE.md §5, "Run on samples".
+// Post-hoc string slice for display, on top of sandbox.ts's MAX_STDOUT_BYTES capture cap (which
+// applies to real judging too). See ARCHITECTURE.md §5, "Run on samples".
 const MAX_ACTUAL_OUTPUT_CHARS = 4096;
 
 export interface RunSamplesResult {
@@ -41,7 +40,7 @@ export async function runSamples(code: string, problem: ProblemDoc): Promise<Run
         verdict = 'TLE';
       } else if (result.kind === 'oom') {
         verdict = 'MLE';
-      } else if (result.exitCode !== 0) {
+      } else if (result.kind === 'output-limit' || result.exitCode !== 0) {
         verdict = 'RE';
         actualOutput = result.stdout;
       } else if (!compareOutput(result.stdout, sample.output)) {

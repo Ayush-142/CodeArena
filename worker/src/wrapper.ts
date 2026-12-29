@@ -5,6 +5,8 @@
 export type RunResult =
   | { kind: 'timeout'; execTimeMs: number }
   | { kind: 'oom'; execTimeMs?: number }
+  /** Killed for printing more than MAX_STDOUT_BYTES; stdout holds what was kept. */
+  | { kind: 'output-limit'; stdout: string; execTimeMs?: undefined }
   | { kind: 'exited'; exitCode: number; stdout: string; execTimeMs?: number };
 
 export interface WrapperReport {
@@ -21,6 +23,8 @@ export interface WrapperReport {
 //
 // - The report goes to the exec's real stderr, kept on fd 3 and closed for the program, whose
 //   own stderr is /dev/null. The program therefore has no way to forge a report.
+// - `judge-start` is sent just before launch so the worker's kill timer covers the program and
+//   not however long Docker took to start the exec (seconds, on an overloaded host).
 // - The exec's stdout pipe is handed to uid 1000 so programs that open /dev/stdout by path
 //   still work, as they did when submissions ran as root.
 // - Everything after the program exits uses bash builtins only: a fork bomb can leave the
@@ -37,6 +41,7 @@ export const WRAPPER_SCRIPT = [
   'oom_kills() { REPLY=-1; local k v; while read -r k v; do [[ $k == oom_kill ]] && REPLY=$v; done </sys/fs/cgroup/memory.events; }',
   `chown ${PROGRAM_UID}:${PROGRAM_UID} /proc/self/fd/1`,
   'oom_kills; oom_before=$REPLY',
+  'echo judge-start >&3',
   'start=${EPOCHREALTIME//[.,]/}',
   `setpriv --reuid=${PROGRAM_UID} --regid=${PROGRAM_UID} --clear-groups --no-new-privs /tmp/a.out </tmp/input.txt 3>&-`,
   'code=$?',
@@ -56,15 +61,23 @@ export const WRAPPER_SCRIPT = [
 ].join('\n');
 
 const REPORT_PATTERN =
-  /^judge-report exit=(\d{1,3}) elapsed_ns=(\d{1,15}) procs=(\d{1,9}) files=(\d{1,9}) oom=(-1|\d{1,9})\n$/;
+  /^judge-start\njudge-report exit=(\d{1,3}) elapsed_ns=(\d{1,15}) procs=(\d{1,9}) files=(\d{1,9}) oom=(-1|\d{1,9})\n$/;
 
-/** Strict: the wrapper's stderr must be exactly one well-formed report line, else null. */
+/** Strict: the wrapper's stderr must be exactly the start line and one valid report, else null. */
 export function parseWrapperReport(stderr: string): WrapperReport | null {
   const match = REPORT_PATTERN.exec(stderr);
   if (!match) return null;
   const [exitCode, elapsedNs, leftoverProcs, leftoverFiles, oomKills] = match.slice(1).map(Number);
   if (exitCode > 255) return null;
   return { exitCode, elapsedNs, leftoverProcs, leftoverFiles, oomKills };
+}
+
+export type RunPhase = 'launching' | 'program' | 'finishing';
+
+/** Where a run has got to, judging by how much of its stderr has arrived. */
+export function runPhase(stderr: string): RunPhase {
+  const lines = stderr.split('\n').length - 1;
+  return lines === 0 ? 'launching' : lines === 1 ? 'program' : 'finishing';
 }
 
 export interface FinishedRun {

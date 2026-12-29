@@ -270,14 +270,55 @@ int main() {
   );
 }
 
+async function outputCap(): Promise<void> {
+  const code = `#include <cstdio>
+#include <cstring>
+int main() {
+  int mode; scanf("%d", &mode);
+  static char block[65536]; memset(block, 'y', sizeof block);
+  if (mode == 0) for (;;) fwrite(block, 1, sizeof block, stdout);
+  for (int i = 0; i < 16; i++) fwrite(block, 1, sizeof block, stdout); // exactly 1 MiB
+  if (mode == 2) putchar('y');
+}`;
+  await withSandbox(code, async (sandbox) => {
+    await sandbox.run('1'); // warm up buffers and JIT before taking the baseline
+    const before = process.memoryUsage().rss;
+    let peak = before;
+    const sampler = setInterval(() => (peak = Math.max(peak, process.memoryUsage().rss)), 5);
+    const flood = await sandbox.run('0');
+    clearInterval(sampler);
+    const riseMb = Math.round((peak - before) / 1e6);
+    check('endless output -> output-limit (RE), small memory rise', flood.kind === 'output-limit' && riseMb < 50, {
+      kind: flood.kind,
+      kept: 'stdout' in flood ? flood.stdout.length : null,
+      riseMb,
+    });
+    const exact = await sandbox.run('1');
+    const over = await sandbox.run('2');
+    const ok = exact.kind === 'exited' && exact.stdout.length === 1024 * 1024 && over.kind === 'output-limit';
+    check('exactly 1 MiB passes, one byte more does not', ok, [exact.kind, over.kind]);
+  });
+  const verdict = await judge(code, makeProblem('flood', LIMITS, ['0']), async () => '0');
+  check('flood is judged RE', verdict.verdict === 'RE', { ...verdict, output: verdict.output?.length });
+
+  const errors = await compileCode(`template <int N> struct S { S<N + 1> s; };\n${'undefined_name;\n'.repeat(5000)}`);
+  const size = errors.ok ? -1 : Buffer.byteLength(errors.compileError);
+  check('huge compiler output is capped at 8 KB', size > 4096 && size <= 8192, `${size} bytes`);
+  const noisy = await compileCode(`#warning ${'w'.repeat(20_000)}\nint main() {}`);
+  check('huge warnings do not fail a good compile', noisy.ok);
+}
+
 const preexisting = new Set(await judgeContainers());
 const started = Date.now();
 
-// Checks that count containers or measure this process run alone; the rest run in small groups
-// so the whole script stays around a minute without oversubscribing the machine.
+// Groups run one after another on purpose: overlapping them overloads the Docker VM, and slow
+// programs then get (correct) TLEs that look like failures. Takes about two minutes, mostly the
+// 500 trivial runs, whose rate is limited by the Docker daemon.
 await containerCount();
+await outputCap();
 await tampering();
-await Promise.all([trivialRuns(), ...['is-prime', 'two-sum', 'longest-increasing-subsequence'].map(solutions)]);
+await trivialRuns();
+await Promise.all(['is-prime', 'two-sum', 'longest-increasing-subsequence'].map(solutions));
 await verdicts();
 await Promise.all([sampleTimeout(), isolation(), leftoverProcesses()]);
 

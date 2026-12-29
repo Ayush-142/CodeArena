@@ -50,7 +50,7 @@ export async function judge(
       if (result.kind === 'oom') {
         return { verdict: 'MLE', failedTestIndex: i, execTimeMs: maxExecTimeMs };
       }
-      if (result.exitCode !== 0) {
+      if (result.kind === 'output-limit' || result.exitCode !== 0) {
         return {
           verdict: 'RE',
           failedTestIndex: i,

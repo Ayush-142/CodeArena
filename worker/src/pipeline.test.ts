@@ -46,6 +46,16 @@ describe('judge', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  it('maps output over the cap to RE', async () => {
+    run.mockResolvedValueOnce({ kind: 'output-limit', stdout: 'yyy' });
+    expect(await judge('', problem, loadTestFile)).toEqual({
+      verdict: 'RE',
+      failedTestIndex: 0,
+      execTimeMs: undefined,
+      output: 'yyy',
+    });
+  });
+
   it('closes the sandbox when a run throws', async () => {
     run.mockRejectedValueOnce(new Error('docker down'));
     await expect(judge('', problem, loadTestFile)).rejects.toThrow('docker down');
@@ -55,9 +65,12 @@ describe('judge', () => {
 
 describe('runSamples', () => {
   it('runs every sample even after a failure, and closes the sandbox', async () => {
-    run.mockResolvedValueOnce(timeout).mockResolvedValueOnce({ kind: 'oom' }).mockResolvedValueOnce(pass(1));
+    run
+      .mockResolvedValueOnce({ kind: 'output-limit', stdout: 'yyy' })
+      .mockResolvedValueOnce({ kind: 'oom' })
+      .mockResolvedValueOnce(pass(1));
     const result = await runSamples('', problem);
-    expect(result.samples.map((s) => s.verdict)).toEqual(['TLE', 'MLE', 'AC']);
+    expect(result.samples.map((s) => s.verdict)).toEqual(['RE', 'MLE', 'AC']);
     expect(close).toHaveBeenCalledTimes(1);
   });
 });

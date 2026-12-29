@@ -1,15 +1,19 @@
 import Docker from 'dockerode';
-import { Writable } from 'node:stream';
+import type { Duplex } from 'node:stream';
 import * as tar from 'tar-stream';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { BoundedOutput, truncateUtf8 } from './boundedOutput.js';
+import { positiveIntEnv } from './env.js';
 import {
   WRAPPER_SCRIPT,
   classifyRun,
   isReusable,
   keepAliveSeconds,
   parseWrapperReport,
+  runPhase,
+  type RunPhase,
   type RunResult,
 } from './wrapper.js';
 
@@ -38,8 +42,16 @@ const COMPILE_TIMEOUT_MS = Number(process.env.COMPILE_TIMEOUT_MS) || 20_000;
 const COMPILE_MEMORY_MB = 512; // decoupled from the problem's runtime memory limit
 const COMPILE_KEEP_ALIVE_SECONDS = 60;
 // The time limit itself is applied to the wrapper's in-container measurement. This worker-side
-// kill is the backstop for programs that never exit, so it must also absorb exec overhead.
+// kill, timed from the wrapper's start signal, is the backstop for programs that never exit.
 const RUN_KILL_GRACE_MS = 500;
+// How long Docker may take to launch a run's wrapper, or to report its exit once it is done.
+// Exceeding it is an infrastructure failure (the job throws and is retried), never a verdict.
+const DOCKER_STALL_TIMEOUT_MS = 15_000;
+// A submission printing more than this gets RE. Must stay above the largest expected output of
+// any problem (16 bytes at the time of writing), or correct solutions to it can't pass.
+const MAX_STDOUT_BYTES = positiveIntEnv('MAX_STDOUT_BYTES', 1024 * 1024);
+const MAX_COMPILE_ERROR_BYTES = 8 * 1024;
+const MAX_WRAPPER_REPORT_BYTES = 1024; // the report is one short line
 const POLL_INTERVAL_MS = 10;
 // Upper bound on waiting for an exec's output stream to end once the exec itself has exited.
 const STREAM_END_TIMEOUT_MS = 1_000;
@@ -57,7 +69,21 @@ const COMPILE_FLAGS = readFileSync(
   'utf8',
 ).trim();
 
+interface ExecLimits {
+  timeoutMs: number;
+  maxStdoutBytes: number;
+  maxStderrBytes: number;
+  /**
+   * What to do when stdout passes its cap: 'kill' the container and report an overflow, or
+   * 'truncate' and let the command finish. Excess stderr is always just dropped.
+   */
+  onStdoutOverflow: 'kill' | 'truncate';
+  /** Called with all stderr so far on each chunk; a returned number restarts the timeout. */
+  onStderr?: (stderr: string) => number | undefined;
+}
+
 interface ExecResult {
+  kind: 'exited';
   stdout: string;
   stderr: string;
   exitCode: number;
@@ -66,6 +92,8 @@ interface ExecResult {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+type ExecOutcome = ExecResult | { kind: 'timeout' } | { kind: 'overflow'; stdout: string };
 
 function buildTar(entries: { name: string; content: string }[]): Promise<Buffer> {
   const pack = tar.pack();
@@ -98,83 +126,85 @@ function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
 // process has actually finished. Polling exec.inspect() for completion
 // sidesteps the same early 'end'/'close' event unreliability.
 //
-// Bounded by timeoutMs: on expiry the whole container is killed (the exec'd process plus the
-// keep-alive) — there is no separate way to kill just this exec.
-async function execWithTimeout(
+// Bounded in time and in memory: on timeout or fatal overflow the whole container is killed
+// (the exec'd process plus the keep-alive) — there is no separate way to kill just this exec.
+async function execBounded(
   container: Docker.Container,
   cmd: string[],
-  timeoutMs: number,
-): Promise<ExecResult | 'timeout'> {
+  limits: ExecLimits,
+): Promise<ExecOutcome> {
   const exec = await container.exec({
     Cmd: cmd,
     AttachStdout: true,
     AttachStderr: true,
   });
 
-  let stopped = false;
+  // The first of these to happen ends the exec early; later ones are ignored.
+  let stopped: Exclude<ExecOutcome, ExecResult> | undefined;
+  let signalStop: () => void = () => {};
+  const stopSignal = new Promise<void>((resolve) => (signalStop = resolve));
+  const stop = (outcome: Exclude<ExecOutcome, ExecResult>) => {
+    stopped ??= outcome;
+    signalStop();
+  };
   let timer: NodeJS.Timeout | undefined;
-  const timedOut = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => {
-      stopped = true;
-      resolve('timeout');
-    }, timeoutMs);
+  const startTimer = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stop({ kind: 'timeout' }), ms);
+  };
+  startTimer(limits.timeoutMs);
+
+  let outputStream: Duplex | undefined;
+  let exited = false;
+  const stdout = new BoundedOutput(limits.maxStdoutBytes, () => {
+    if (limits.onStdoutOverflow === 'kill') stop({ kind: 'overflow', stdout: stdout.text() });
+  });
+  const stderr = new BoundedOutput(limits.maxStderrBytes, undefined, () => {
+    const restartMs = limits.onStderr?.(stderr.text());
+    if (restartMs !== undefined && !exited) startTimer(restartMs);
   });
 
-  const execute = async (): Promise<ExecResult | 'timeout'> => {
+  const execute = async (): Promise<ExecResult | undefined> => {
     const stream = await exec.start({});
+    outputStream = stream;
     const streamEnded = new Promise<void>((resolve) => {
       stream.once('end', resolve);
       stream.once('close', resolve);
-      stream.once('error', () => resolve());
+      // on, not once: killing the container can make the stream error again later, and an
+      // 'error' event with no listener would crash the worker.
+      stream.on('error', () => resolve());
     });
 
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    docker.modem.demuxStream(
-      stream,
-      new Writable({
-        write(chunk, _enc, cb) {
-          stdoutChunks.push(chunk);
-          cb();
-        },
-      }),
-      new Writable({
-        write(chunk, _enc, cb) {
-          stderrChunks.push(chunk);
-          cb();
-        },
-      }),
-    );
+    docker.modem.demuxStream(stream, stdout, stderr);
 
     // Running:false alone does not mean "finished": just after exec.start() Docker can report
     // Running:false with ExitCode:null because the process hasn't been launched yet. Only a
-    // non-null ExitCode is proof of exit. `stopped` ends the loop once the timeout has fired,
+    // non-null ExitCode is proof of exit. `stopped` ends the loop on timeout or overflow,
     // since a killed container's exec may never get an ExitCode.
     let info = await exec.inspect();
     while (info.Running || info.ExitCode === null) {
-      if (stopped) return 'timeout';
+      if (stopped) return undefined;
       await sleep(POLL_INTERVAL_MS);
       info = await exec.inspect();
     }
+    exited = true;
     clearTimeout(timer);
 
     // The process has exited, but its last output may still be in flight. Capped because a
     // background process that inherited stdout would otherwise hold the stream open.
     await Promise.race([streamEnded, sleep(STREAM_END_TIMEOUT_MS)]);
 
-    return {
-      stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-      stderr: Buffer.concat(stderrChunks).toString('utf8'),
-      exitCode: info.ExitCode,
-    };
+    return { kind: 'exited', stdout: stdout.text(), stderr: stderr.text(), exitCode: info.ExitCode };
   };
 
   try {
-    const result = await Promise.race([execute(), timedOut]);
-    if (result === 'timeout') await container.kill().catch(() => {});
-    return result;
+    const result = await Promise.race([execute(), stopSignal]);
+    if (result && !stopped) return result;
+    await container.kill().catch(() => {});
+    return stopped ?? { kind: 'timeout' };
   } finally {
     clearTimeout(timer);
+    outputStream?.destroy(); // stop reading whatever a killed or leftover process still sends
   }
 }
 
@@ -205,18 +235,24 @@ export async function compileCode(code: string): Promise<CompileResult> {
     const tarBuffer = await buildTar([{ name: 'main.cpp', content: code }]);
     await container.putArchive(tarBuffer, { path: '/tmp' });
 
-    const compile = await execWithTimeout(
+    const compile = await execBounded(
       container,
       ['sh', '-c', `g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
-      COMPILE_TIMEOUT_MS,
+      {
+        timeoutMs: COMPILE_TIMEOUT_MS,
+        maxStdoutBytes: MAX_COMPILE_ERROR_BYTES,
+        maxStderrBytes: MAX_COMPILE_ERROR_BYTES,
+        // Noisy warnings must not fail a compile that would otherwise succeed.
+        onStdoutOverflow: 'truncate',
+      },
     );
-    if (compile === 'timeout') {
+    if (compile.kind !== 'exited') {
       // Explicit duration so this reads distinctly from a real compiler error — a bare
       // "compilation timed out" looks like it could be another flavor of CE at a glance.
       return { ok: false, compileError: `compilation timed out after ${COMPILE_TIMEOUT_MS / 1000}s` };
     }
     if (compile.exitCode !== 0) {
-      return { ok: false, compileError: compile.stderr || compile.stdout };
+      return { ok: false, compileError: truncateUtf8(compile.stderr || compile.stdout, MAX_COMPILE_ERROR_BYTES) };
     }
 
     const archiveStream = await container.getArchive({ path: '/tmp/a.out' });
@@ -252,8 +288,26 @@ export class RunSandbox {
       await container.putArchive(await buildTar([{ name: 'input.txt', content: input }]), { path: '/tmp' });
 
       const { timeLimitMs } = this.limits;
-      const run = await execWithTimeout(container, ['bash', '-c', WRAPPER_SCRIPT], timeLimitMs + RUN_KILL_GRACE_MS);
-      if (run === 'timeout') {
+      let phase = 'launching' as RunPhase;
+      const run = await execBounded(container, ['bash', '-c', WRAPPER_SCRIPT], {
+        timeoutMs: DOCKER_STALL_TIMEOUT_MS,
+        onStderr: (stderr) => {
+          const previous = phase;
+          phase = runPhase(stderr);
+          if (phase === previous) return undefined;
+          return phase === 'program' ? timeLimitMs + RUN_KILL_GRACE_MS : DOCKER_STALL_TIMEOUT_MS;
+        },
+        maxStdoutBytes: MAX_STDOUT_BYTES,
+        maxStderrBytes: MAX_WRAPPER_REPORT_BYTES,
+        onStdoutOverflow: 'kill',
+      });
+      if (run.kind === 'overflow') {
+        return { kind: 'output-limit', stdout: run.stdout };
+      }
+      if (run.kind === 'timeout') {
+        if (phase !== 'program') {
+          throw new Error(`Docker stalled for ${DOCKER_STALL_TIMEOUT_MS}ms while ${phase} a test run`);
+        }
         // Killed before the wrapper could report; the program ran for at least the limit.
         return { kind: 'timeout', execTimeMs: timeLimitMs };
       }

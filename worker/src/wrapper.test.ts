@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyRun, isReusable, keepAliveSeconds, parseWrapperReport, type WrapperReport } from './wrapper.js';
+import { classifyRun, isReusable, keepAliveSeconds, parseWrapperReport, runPhase, type WrapperReport } from './wrapper.js';
 
 const CLEAN: WrapperReport = { exitCode: 0, elapsedNs: 1_500_000, leftoverProcs: 0, leftoverFiles: 0, oomKills: 0 };
 const run = (overrides: Partial<Parameters<typeof classifyRun>[0]> = {}) =>
@@ -7,7 +7,7 @@ const run = (overrides: Partial<Parameters<typeof classifyRun>[0]> = {}) =>
 
 describe('parseWrapperReport', () => {
   it('parses a well-formed report', () => {
-    expect(parseWrapperReport('judge-report exit=139 elapsed_ns=1234000 procs=2 files=1 oom=0\n')).toEqual({
+    expect(parseWrapperReport('judge-start\njudge-report exit=139 elapsed_ns=1234000 procs=2 files=1 oom=0\n')).toEqual({
       exitCode: 139,
       elapsedNs: 1_234_000,
       leftoverProcs: 2,
@@ -17,7 +17,7 @@ describe('parseWrapperReport', () => {
   });
 
   it('accepts zero elapsed time and an unknown OOM count', () => {
-    expect(parseWrapperReport('judge-report exit=0 elapsed_ns=0000 procs=0 files=0 oom=-1\n')).toMatchObject({
+    expect(parseWrapperReport('judge-start\njudge-report exit=0 elapsed_ns=0000 procs=0 files=0 oom=-1\n')).toMatchObject({
       elapsedNs: 0,
       oomKills: -1,
     });
@@ -25,16 +25,28 @@ describe('parseWrapperReport', () => {
 
   it.each([
     ['empty', ''],
-    ['truncated', 'judge-report exit=0 elapsed_ns=12'],
-    ['missing trailing newline', 'judge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0'],
-    ['empty field', 'judge-report exit= elapsed_ns=1 procs=0 files=0 oom=0\n'],
-    ['negative elapsed', 'judge-report exit=0 elapsed_ns=-5 procs=0 files=0 oom=0\n'],
-    ['negative leftovers', 'judge-report exit=0 elapsed_ns=1 procs=-1 files=0 oom=0\n'],
-    ['out-of-range exit code', 'judge-report exit=999 elapsed_ns=1 procs=0 files=0 oom=0\n'],
-    ['leading noise', 'bash: warning\njudge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0\n'],
-    ['two reports', 'judge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0\n'.repeat(2)],
+    ['truncated', 'judge-start\njudge-report exit=0 elapsed_ns=12'],
+    ['start only', 'judge-start\n'],
+    ['no start line', 'judge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0\n'],
+    ['missing trailing newline', 'judge-start\njudge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0'],
+    ['empty field', 'judge-start\njudge-report exit= elapsed_ns=1 procs=0 files=0 oom=0\n'],
+    ['negative elapsed', 'judge-start\njudge-report exit=0 elapsed_ns=-5 procs=0 files=0 oom=0\n'],
+    ['negative leftovers', 'judge-start\njudge-report exit=0 elapsed_ns=1 procs=-1 files=0 oom=0\n'],
+    ['out-of-range exit code', 'judge-start\njudge-report exit=999 elapsed_ns=1 procs=0 files=0 oom=0\n'],
+    ['leading noise', 'bash: warning\njudge-start\njudge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0\n'],
+    ['two reports', 'judge-start\n' + 'judge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0\n'.repeat(2)],
   ])('rejects a malformed report: %s', (_name, stderr) => {
     expect(parseWrapperReport(stderr)).toBeNull();
+  });
+});
+
+describe('runPhase', () => {
+  it('follows the start line and the report', () => {
+    expect(runPhase('')).toBe('launching');
+    expect(runPhase('judge-st')).toBe('launching');
+    expect(runPhase('judge-start\n')).toBe('program');
+    expect(runPhase('judge-start\njudge-rep')).toBe('program');
+    expect(runPhase('judge-start\njudge-report exit=0 elapsed_ns=1 procs=0 files=0 oom=0\n')).toBe('finishing');
   });
 });
 
