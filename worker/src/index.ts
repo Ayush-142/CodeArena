@@ -10,6 +10,8 @@ import { runSamples } from './run.js';
 import { writeRunRecord } from './runStore.js';
 import { recordVerdict, recordRun, recordJudgeLatency, startWorkerHeartbeat } from './metrics.js';
 import { logger } from './logger.js';
+import { positiveIntEnv } from './env.js';
+import { gracefulShutdown } from './shutdown.js';
 
 interface SubmissionJobData {
   submissionId: string;
@@ -25,6 +27,18 @@ interface RunJobData {
   language: 'cpp';
 }
 
+// How many submissions this process judges at once. The `runs` queue always adds one more. Each
+// concurrent job can hold a 512 MB compile container — see worker/.env.example before raising.
+const JUDGE_CONCURRENCY = positiveIntEnv('JUDGE_CONCURRENCY', 1);
+
+// Async work started by job event handlers, which BullMQ doesn't wait for. Tracked so shutdown
+// can let it finish before closing the connections it uses.
+const handlerWork = new Set<Promise<unknown>>();
+function trackHandlerWork(work: Promise<unknown>): void {
+  handlerWork.add(work);
+  void work.finally(() => handlerWork.delete(work));
+}
+
 await mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/codearena');
 
 // Phase 6: dynamic import (not a static one alongside the imports above) so
@@ -32,7 +46,7 @@ await mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/codea
 // consuming the `integrity` queue - only runs after mongoose has connected,
 // matching the execution order the submissions/runs workers below get for
 // free by being defined textually after the same await.
-await import('./integrity.js');
+const { integrityWorker } = await import('./integrity.js');
 
 const worker = new Worker<SubmissionJobData>(
   'submissions',
@@ -93,7 +107,7 @@ const worker = new Worker<SubmissionJobData>(
 
     return { verdict: result.verdict };
   },
-  { connection: { url: redisUrl }, prefix: 'queue' },
+  { connection: { url: redisUrl }, prefix: 'queue', concurrency: JUDGE_CONCURRENCY },
 );
 
 worker.on('ready', () => {
@@ -157,11 +171,41 @@ runsWorker.on('failed', (job, err) => {
   logger.error({ runId: job?.data.runId, err: err.message }, 'run job failed');
   if (!job?.data) return;
   const { runId, userId } = job.data;
-  writeRunRecord({ runId, userId, status: 'failed', samples: [] })
-    .then(() => redisClient.publish('ch:run', JSON.stringify({ runId, userId })))
-    .catch((writeErr) => logger.error({ runId, err: writeErr }, 'failed to write failed-run record'));
+  trackHandlerWork(
+    writeRunRecord({ runId, userId, status: 'failed', samples: [] })
+      .then(() => redisClient.publish('ch:run', JSON.stringify({ runId, userId })))
+      .catch((writeErr) => logger.error({ runId, err: writeErr }, 'failed to write failed-run record')),
+  );
 });
 
-startWorkerHeartbeat();
+const stopHeartbeat = startWorkerHeartbeat();
 
-logger.info('Worker started');
+// Active jobs run to completion before anything they depend on is closed. If this outlasts the
+// container's stop_grace_period (docker-compose.prod.yml), the process is killed and BullMQ
+// hands the interrupted job to the next worker as stalled.
+let shuttingDown = false;
+async function onSignal(signal: NodeJS.Signals): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info({ signal }, 'shutting down, waiting for active jobs');
+  try {
+    await gracefulShutdown({
+      workers: [worker, runsWorker, integrityWorker],
+      settleHandlers: () => Promise.allSettled(handlerWork),
+      closeConnections: [
+        async () => stopHeartbeat(),
+        () => redisClient.quit(),
+        () => mongoose.disconnect(),
+      ],
+    });
+    logger.info('shutdown complete');
+    process.exit(0);
+  } catch (err) {
+    logger.error({ err }, 'shutdown failed');
+    process.exit(1);
+  }
+}
+process.on('SIGTERM', onSignal);
+process.on('SIGINT', onSignal);
+
+logger.info({ judgeConcurrency: JUDGE_CONCURRENCY }, 'Worker started');
