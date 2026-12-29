@@ -90,8 +90,9 @@ int main() { while (1) fork(); }
 The sandbox's `--pids-limit=64` stops it from consuming host resources — `fork()` starts failing
 once the cap is hit, so the loop spins on failed forks until the worker's wall-clock timeout kills
 the container. Verdict comes back TLE or RE depending on exact timing — the point isn't which one,
-it's that **the worker process itself is never at risk**: this is a fresh, network-isolated,
-non-root, memory/CPU/pids-capped container every time (§6), not the host.
+it's that **the worker process itself is never at risk**: this is a network-isolated,
+memory/CPU/pids-capped container running the program as an unprivileged user (§6), not the host —
+and a container that has seen a timeout or a leftover process is thrown away, never reused.
 
 ### 4c. Hint quota exhaustion (no real quota spent)
 

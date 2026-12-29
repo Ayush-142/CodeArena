@@ -74,7 +74,7 @@ already wired up.)_
 | Frontend | Next.js (App Router) + TypeScript + Tailwind CSS |
 | API | Node.js + Express + TypeScript (strict) |
 | Judge worker | Node.js + TypeScript, BullMQ consumer, dockerode |
-| Sandbox | Docker containers, one per compile/run step |
+| Sandbox | Docker containers: one to compile, one reused across a submission's tests |
 | Database | MongoDB + Mongoose |
 | Coordination | Redis (queue, pub/sub, leaderboards, rate limits, cache, metrics) |
 | Real-time | Socket.io + Redis adapter |
@@ -91,9 +91,13 @@ for the full reasoning and the alternative that was rejected.
 
 - **Queue decoupling** (§2, §5) — the API never runs user code; it only enqueues a job and
   returns `202` immediately. Judging throughput and API responsiveness scale independently.
-- **Sandbox flags are non-negotiable** (§6) — `--network=none`, memory/CPU/pids caps, read-only
-  root + tmpfs scratch, non-root, worker-enforced wall-clock timeout. Never weakened for
-  convenience, including in CI.
+- **Sandbox flags are non-negotiable** (§6) — `--network=none`, memory/CPU/pids caps, an output cap,
+  the program run as an unprivileged user, worker-enforced wall-clock timeout. Never weakened for
+  convenience, including in CI. (A read-only root filesystem is planned, not yet in place.)
+- **One run container per submission, reused only while clean** — tests share a container to
+  avoid paying container start-up for each one. After a timeout, OOM, non-zero exit, or any
+  leftover process or file, it is discarded and the next test gets a fresh one, so no test can
+  see or affect another.
 - **Redis's six jobs, kept distinct** (§7) — queue, pub/sub, leaderboards, rate limits, cache,
   and metrics. Each is a separate interview answer, not one blob of "Redis does
   stuff."
@@ -122,6 +126,10 @@ Three independent load tests against the deployed B2s VM (2 vCPU / 4 GB): the ju
 under sustained submission load, the C++ compile step in isolation, and the read path (pages +
 API) pushed to its breaking point. Raw output for every number below is saved under
 `scripts/results/` — nothing here is derived or estimated.
+
+> **The judge figures (sections 1 and 2) were measured before the worker began reusing one run
+> container per submission.** At that time every test ran in its own container. They have not
+> been re-measured since.
 
 #### 1. Judge pipeline (submit → verdict)
 
@@ -163,7 +171,7 @@ warm-up discard.
 | **Average** | **~70%** |
 
 Compile is only **~8% of total judge latency** even with the fix (~3.2s typical judge wall time
-is dominated by BullMQ pickup and sequential per-test container spin-up) — a compile-time win
+was dominated by BullMQ pickup and the per-test container spin-up used at the time) — a compile-time win
 specifically, not a proportional judge-latency win.
 
 Raw output: `scripts/results/pch-compile-benchmark-2026-07-15.txt`
@@ -208,6 +216,14 @@ Then, in three separate terminals:
 npm run dev:api        # :3001
 npm run dev:worker      # BullMQ consumer, no HTTP port
 npm run dev:frontend    # :3000
+```
+
+After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes a
+couple of minutes and needs only the judge image, no Mongo/Redis/MinIO):
+
+```bash
+docker build -f worker/judge/Dockerfile -t codearena-judge:12-bookworm .
+npm run verify:sandbox --workspace worker
 ```
 
 Visit `http://localhost:3000`. `/styleguide` is the living design-system reference. See
