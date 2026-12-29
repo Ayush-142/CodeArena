@@ -4,6 +4,14 @@ import * as tar from 'tar-stream';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import {
+  WRAPPER_SCRIPT,
+  classifyRun,
+  isReusable,
+  keepAliveSeconds,
+  parseWrapperReport,
+  type RunResult,
+} from './wrapper.js';
 
 export interface CompileSuccess {
   ok: true;
@@ -14,11 +22,6 @@ export interface CompileFailure {
   compileError: string;
 }
 export type CompileResult = CompileSuccess | CompileFailure;
-
-export type RunResult =
-  | { kind: 'timeout' }
-  | { kind: 'oom' }
-  | { kind: 'exited'; exitCode: number; stdout: string; stderr: string };
 
 export interface RunLimits {
   timeLimitMs: number;
@@ -33,13 +36,17 @@ const docker = new Docker();
 // this can be tuned per-deploy without a code change.
 const COMPILE_TIMEOUT_MS = Number(process.env.COMPILE_TIMEOUT_MS) || 20_000;
 const COMPILE_MEMORY_MB = 512; // decoupled from the problem's runtime memory limit
+const COMPILE_KEEP_ALIVE_SECONDS = 60;
+// The time limit itself is applied to the wrapper's in-container measurement. This worker-side
+// kill is the backstop for programs that never exit, so it must also absorb exec overhead.
+const RUN_KILL_GRACE_MS = 500;
 const POLL_INTERVAL_MS = 10;
 // Upper bound on waiting for an exec's output stream to end once the exec itself has exited.
 const STREAM_END_TIMEOUT_MS = 1_000;
 
 // Judge sandbox image — see worker/judge/Dockerfile for how this is built (gcc:12-bookworm
 // plus a precompiled bits/stdc++.h). Used for both compiling and running submitted code.
-const JUDGE_IMAGE = 'codearena-judge:12-bookworm';
+export const JUDGE_IMAGE = 'codearena-judge:12-bookworm';
 
 // Read once at module load, not per-compile — this is the SAME file
 // worker/judge/Dockerfile's PCH build reads (see that file's header comment on why these two
@@ -171,13 +178,13 @@ async function execWithTimeout(
   }
 }
 
-function createSandboxContainer(memoryLimitMb: number) {
+function createSandboxContainer(memoryLimitMb: number, keepAlive: number) {
   return docker.createContainer({
     Image: JUDGE_IMAGE,
-    // Bounded keep-alive process: if the worker crashes mid-job, the container
-    // self-terminates after 60s instead of leaking forever. It is not itself a
-    // step timeout — compile/run timeouts are enforced separately below.
-    Cmd: ['sh', '-c', 'sleep 60'],
+    // Bounded keep-alive process: if the worker crashes mid-job, the container stops by itself
+    // instead of running forever. It is not a step timeout — compile/run timeouts are enforced
+    // separately. Exec'd directly (no shell) so it is PID 1, which the run wrapper relies on.
+    Cmd: ['sleep', String(keepAlive)],
     HostConfig: {
       Memory: memoryLimitMb * 1024 * 1024,
       MemorySwap: memoryLimitMb * 1024 * 1024, // equal to Memory: no additional swap
@@ -190,7 +197,7 @@ function createSandboxContainer(memoryLimitMb: number) {
 }
 
 export async function compileCode(code: string): Promise<CompileResult> {
-  const container = await createSandboxContainer(COMPILE_MEMORY_MB);
+  const container = await createSandboxContainer(COMPILE_MEMORY_MB, COMPILE_KEEP_ALIVE_SECONDS);
 
   try {
     await container.start();
@@ -220,47 +227,71 @@ export async function compileCode(code: string): Promise<CompileResult> {
   }
 }
 
-// Per ARCHITECTURE.md §6, every run happens in a fresh Docker container — so
-// this creates one container per test case rather than reusing a single
-// container across a submission's tests. Tradeoff: container create/start
-// latency (tens-to-low-hundreds of ms) is paid per test instead of once per
-// submission. TODO(ARCHITECTURE.md): pool/reuse sandbox containers across
-// tests once this becomes a bottleneck — not needed at current problem sizes.
-export async function runTest(
-  binaryTar: Buffer,
-  input: string,
-  limits: RunLimits,
-): Promise<RunResult> {
-  const container = await createSandboxContainer(limits.memoryLimitMb);
+// Runs one submission's tests, reusing a single container for as long as every run in it is
+// clean (exit 0, no leftover process or file). Anything else discards the container, and the
+// next run() lazily creates a fresh one, so no test can observe or be affected by an earlier
+// one. Expected output is never sent to the container. Callers must close() in a finally block.
+// Not safe for overlapping run() calls.
+//
+// TODO(ARCHITECTURE.md): ReadonlyRootfs + a tmpfs /tmp. Not a flag flip: Docker rejects
+// putArchive on a read-only root filesystem, so getting the binary and input in needs a
+// separate redesign.
+export class RunSandbox {
+  private container: Docker.Container | undefined;
 
-  try {
-    await container.start();
+  constructor(
+    private readonly binaryTar: Buffer,
+    private readonly limits: RunLimits,
+    private readonly testCount: number,
+  ) {}
 
-    await container.putArchive(binaryTar, { path: '/tmp' });
-    const inputTar = await buildTar([{ name: 'input.txt', content: input }]);
-    await container.putArchive(inputTar, { path: '/tmp' });
+  async run(input: string): Promise<RunResult> {
+    let reusable = false;
+    try {
+      const container = this.container ?? (await this.createContainer());
+      await container.putArchive(await buildTar([{ name: 'input.txt', content: input }]), { path: '/tmp' });
 
-    const run = await execWithTimeout(
-      container,
-      ['sh', '-c', '/tmp/a.out < /tmp/input.txt'],
-      limits.timeLimitMs,
+      const { timeLimitMs } = this.limits;
+      const run = await execWithTimeout(container, ['bash', '-c', WRAPPER_SCRIPT], timeLimitMs + RUN_KILL_GRACE_MS);
+      if (run === 'timeout') {
+        // Killed before the wrapper could report; the program ran for at least the limit.
+        return { kind: 'timeout', execTimeMs: timeLimitMs };
+      }
+
+      const report = parseWrapperReport(run.stderr);
+      const oomKilled =
+        report && report.oomKills >= 0 ? report.oomKills > 0 : (await container.inspect()).State.OOMKilled;
+      const result = classifyRun({
+        report,
+        wrapperExitCode: run.exitCode,
+        oomKilled,
+        stdout: run.stdout,
+        timeLimitMs,
+      });
+      reusable = isReusable(result, report);
+      return result;
+    } finally {
+      if (!reusable) await this.close();
+    }
+  }
+
+  /** Removes the current container, if any. Idempotent. */
+  async close(): Promise<void> {
+    const container = this.container;
+    this.container = undefined;
+    await container?.remove({ force: true }).catch(() => {});
+  }
+
+  private async createContainer(): Promise<Docker.Container> {
+    const { memoryLimitMb, timeLimitMs } = this.limits;
+    const container = await createSandboxContainer(
+      memoryLimitMb,
+      keepAliveSeconds(this.testCount, timeLimitMs, RUN_KILL_GRACE_MS),
     );
-    if (run === 'timeout') {
-      return { kind: 'timeout' };
-    }
-
-    const info = await container.inspect();
-    if (info.State.OOMKilled) {
-      return { kind: 'oom' };
-    }
-
-    return { kind: 'exited', exitCode: run.exitCode, stdout: run.stdout, stderr: run.stderr };
-  } finally {
-    // TODO(ARCHITECTURE.md): cap captured stdout/stderr size — currently
-    // unbounded, so a program that prints gigabytes is read fully into memory.
-    // TODO(ARCHITECTURE.md): harden the container with ReadonlyRootfs + a tmpfs
-    // mount for /tmp and a non-root User instead of running as root on a
-    // writable filesystem.
-    await container.remove({ force: true }).catch(() => {});
+    // Recorded before start() so run()'s cleanup removes it even if starting or copying fails.
+    this.container = container;
+    await container.start();
+    await container.putArchive(this.binaryTar, { path: '/tmp' });
+    return container;
   }
 }

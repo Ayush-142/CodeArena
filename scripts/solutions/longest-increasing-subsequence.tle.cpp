@@ -13,7 +13,7 @@ int main() {
   std::vector<long long> a(n);
   for (auto& x : a) std::cin >> x;
   volatile long long busy = 0;
-  for (long long i = 0; i < 3000000000LL; i++) {
+  for (long long i = 0; i < 30000000000LL; i++) {
     busy += i;
   }
   std::vector<long long> tails;
