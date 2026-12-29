@@ -33,7 +33,9 @@ const docker = new Docker();
 // this can be tuned per-deploy without a code change.
 const COMPILE_TIMEOUT_MS = Number(process.env.COMPILE_TIMEOUT_MS) || 20_000;
 const COMPILE_MEMORY_MB = 512; // decoupled from the problem's runtime memory limit
-const POLL_INTERVAL_MS = 50;
+const POLL_INTERVAL_MS = 10;
+// Upper bound on waiting for an exec's output stream to end once the exec itself has exited.
+const STREAM_END_TIMEOUT_MS = 1_000;
 
 // Judge sandbox image — see worker/judge/Dockerfile for how this is built (gcc:12-bookworm
 // plus a precompiled bits/stdc++.h). Used for both compiling and running submitted code.
@@ -52,6 +54,10 @@ interface ExecResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function buildTar(entries: { name: string; content: string }[]): Promise<Buffer> {
@@ -84,65 +90,85 @@ function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
 // produced after that point) the instant `.end()` is called, before the
 // process has actually finished. Polling exec.inspect() for completion
 // sidesteps the same early 'end'/'close' event unreliability.
-async function execNoStdin(container: Docker.Container, cmd: string[]): Promise<ExecResult> {
-  const exec = await container.exec({
-    Cmd: cmd,
-    AttachStdout: true,
-    AttachStderr: true,
-  });
-  const stream = await exec.start({});
-
-  const stdoutChunks: Buffer[] = [];
-  const stderrChunks: Buffer[] = [];
-  docker.modem.demuxStream(
-    stream,
-    new Writable({
-      write(chunk, _enc, cb) {
-        stdoutChunks.push(chunk);
-        cb();
-      },
-    }),
-    new Writable({
-      write(chunk, _enc, cb) {
-        stderrChunks.push(chunk);
-        cb();
-      },
-    }),
-  );
-
-  let info = await exec.inspect();
-  while (info.Running) {
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-    info = await exec.inspect();
-  }
-  // Let the demux stream flush anything already buffered before we read it.
-  await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-
-  return {
-    stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-    stderr: Buffer.concat(stderrChunks).toString('utf8'),
-    exitCode: info.ExitCode ?? -1,
-  };
-}
-
+//
+// Bounded by timeoutMs: on expiry the whole container is killed (the exec'd process plus the
+// keep-alive) — there is no separate way to kill just this exec.
 async function execWithTimeout(
   container: Docker.Container,
   cmd: string[],
   timeoutMs: number,
 ): Promise<ExecResult | 'timeout'> {
-  const timedOut = Symbol('timeout');
-  const result = await Promise.race([
-    execNoStdin(container, cmd),
-    new Promise<typeof timedOut>((resolve) => setTimeout(() => resolve(timedOut), timeoutMs)),
-  ]);
+  const exec = await container.exec({
+    Cmd: cmd,
+    AttachStdout: true,
+    AttachStderr: true,
+  });
 
-  if (result === timedOut) {
-    // Kills the whole container cgroup (the exec'd process, plus the keep-alive
-    // shell) — there is no separate way to kill just this exec.
-    await container.kill().catch(() => {});
-    return 'timeout';
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => {
+      stopped = true;
+      resolve('timeout');
+    }, timeoutMs);
+  });
+
+  const execute = async (): Promise<ExecResult | 'timeout'> => {
+    const stream = await exec.start({});
+    const streamEnded = new Promise<void>((resolve) => {
+      stream.once('end', resolve);
+      stream.once('close', resolve);
+      stream.once('error', () => resolve());
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    docker.modem.demuxStream(
+      stream,
+      new Writable({
+        write(chunk, _enc, cb) {
+          stdoutChunks.push(chunk);
+          cb();
+        },
+      }),
+      new Writable({
+        write(chunk, _enc, cb) {
+          stderrChunks.push(chunk);
+          cb();
+        },
+      }),
+    );
+
+    // Running:false alone does not mean "finished": just after exec.start() Docker can report
+    // Running:false with ExitCode:null because the process hasn't been launched yet. Only a
+    // non-null ExitCode is proof of exit. `stopped` ends the loop once the timeout has fired,
+    // since a killed container's exec may never get an ExitCode.
+    let info = await exec.inspect();
+    while (info.Running || info.ExitCode === null) {
+      if (stopped) return 'timeout';
+      await sleep(POLL_INTERVAL_MS);
+      info = await exec.inspect();
+    }
+    clearTimeout(timer);
+
+    // The process has exited, but its last output may still be in flight. Capped because a
+    // background process that inherited stdout would otherwise hold the stream open.
+    await Promise.race([streamEnded, sleep(STREAM_END_TIMEOUT_MS)]);
+
+    return {
+      stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+      stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      exitCode: info.ExitCode,
+    };
+  };
+
+  try {
+    const result = await Promise.race([execute(), timedOut]);
+    if (result === 'timeout') await container.kill().catch(() => {});
+    return result;
+  } finally {
+    clearTimeout(timer);
   }
-  return result;
 }
 
 function createSandboxContainer(memoryLimitMb: number) {
