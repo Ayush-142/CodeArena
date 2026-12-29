@@ -24,13 +24,22 @@ export interface RunJobData {
 // affects behavior while disconnected; no effect on the healthy-connection path.
 const connection = { url: process.env.REDIS_URL || 'redis://127.0.0.1:6379', enableOfflineQueue: false };
 
+// Retries cover infrastructure failures only (Docker, MinIO or Mongo briefly unavailable): every
+// verdict, including CE and RE, is a successful job. Set on the queue rather than per add() so
+// the submit route and recover-stalled-submissions.ts can't drift. After the last attempt the
+// worker sets the submission back to 'queued' (worker/src/submissionJob.ts).
 export const submissionsQueue = new Queue<SubmissionJobData>('submissions', {
   connection,
   prefix: 'queue',
+  defaultJobOptions: {
+    attempts: 3,
+    backoff: { type: 'exponential', delay: 5_000 },
+  },
 });
 
 // Separate from `submissions` so a burst of Run requests can never delay real judging (or vice
-// versa) — see the Run-on-samples plan's Transport section for the full rationale.
+// versa) — see the Run-on-samples plan's Transport section for the full rationale. Deliberately
+// no `attempts`: a failed run is reported as failed, and clicking Run again is the retry.
 export const runsQueue = new Queue<RunJobData>('runs', {
   connection,
   prefix: 'queue',

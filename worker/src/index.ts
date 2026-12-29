@@ -1,21 +1,15 @@
 import 'dotenv/config'; // MUST be first: loads .env before redis.ts reads process.env.REDIS_URL
 import mongoose from 'mongoose';
 import { Worker } from 'bullmq';
-import { Submission } from './models/Submission.js';
 import { Problem } from './models/Problem.js';
-import { judge } from './judge.js';
 import { redisUrl, redisClient } from './redis.js';
-import { scoreContestSubmission } from './scoring.js';
 import { runSamples } from './run.js';
 import { writeRunRecord } from './runStore.js';
-import { recordVerdict, recordRun, recordJudgeLatency, startWorkerHeartbeat } from './metrics.js';
+import { recordRun, startWorkerHeartbeat } from './metrics.js';
 import { logger } from './logger.js';
 import { positiveIntEnv } from './env.js';
 import { gracefulShutdown } from './shutdown.js';
-
-interface SubmissionJobData {
-  submissionId: string;
-}
+import { processSubmissionJob, requeueAfterFinalFailure, type SubmissionJobData } from './submissionJob.js';
 
 // No submissionId — a run never creates a Submission document, so there's nothing to
 // re-read from Mongo except the Problem itself. Mirrors api/src/queue.ts's RunJobData.
@@ -50,63 +44,7 @@ const { integrityWorker } = await import('./integrity.js');
 
 const worker = new Worker<SubmissionJobData>(
   'submissions',
-  async (job) => {
-    // Bound once per job — every log line below carries submissionId, the correlation id
-    // threaded across api/worker/socket logs for this submission (ARCHITECTURE.md §13).
-    const log = logger.child({ submissionId: job.data.submissionId });
-
-    const submission = await Submission.findById(job.data.submissionId);
-    if (!submission) {
-      throw new Error(`submission ${job.data.submissionId} not found`);
-    }
-
-    submission.status = 'running';
-    await submission.save();
-
-    const problem = await Problem.findById(submission.problemId);
-    if (!problem) {
-      throw new Error(`problem ${submission.problemId} not found`);
-    }
-
-    const result = await judge(submission.code, problem);
-
-    submission.status = result.verdict;
-    submission.failedTestIndex = result.failedTestIndex;
-    submission.execTimeMs = result.execTimeMs;
-    submission.output = result.output;
-    submission.compileError = result.compileError;
-    await submission.save();
-
-    await redisClient.publish(
-      'ch:verdicts',
-      JSON.stringify({
-        submissionId: job.data.submissionId,
-        userId: submission.userId.toString(),
-        verdict: result.verdict,
-      }),
-    );
-
-    log.info({ verdict: result.verdict, execTimeMs: result.execTimeMs }, 'verdict recorded');
-
-    // Metrics must never fail the judge job — same posture as contest scoring below.
-    try {
-      await recordVerdict(result.verdict);
-      await recordJudgeLatency(job.timestamp);
-    } catch (err) {
-      log.error({ err }, 'metrics recording failed');
-    }
-
-    // Contest scoring must never fail the judge job — a scoring bug shouldn't cause
-    // BullMQ to re-run compile+sandbox+run for something that already has a verdict.
-    // Any missed increment self-heals at the next leaderboard rebuild/finalization.
-    try {
-      await scoreContestSubmission(submission);
-    } catch (err) {
-      log.error({ err }, 'contest scoring failed');
-    }
-
-    return { verdict: result.verdict };
-  },
+  processSubmissionJob,
   { connection: { url: redisUrl }, prefix: 'queue', concurrency: JUDGE_CONCURRENCY },
 );
 
@@ -115,7 +53,8 @@ worker.on('ready', () => {
 });
 
 worker.on('failed', (job, err) => {
-  logger.error({ submissionId: job?.data.submissionId, err: err.message }, 'judge job failed');
+  logger.error({ submissionId: job?.data.submissionId, err: err.message, final: Boolean(job?.finishedOn) }, 'judge job failed');
+  trackHandlerWork(requeueAfterFinalFailure(job));
 });
 
 // Separate queue from `submissions` so a burst of Run requests can never delay real judging
