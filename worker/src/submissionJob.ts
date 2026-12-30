@@ -7,6 +7,7 @@ import { scoreContestSubmission } from './scoring.js';
 import { recordVerdict, recordJudgeLatency } from './metrics.js';
 import { logger } from './logger.js';
 import { recordSteps, timeStep } from './timings.js';
+import { readLimits } from './env.js';
 
 // Every write of a status or verdict requires one of these, so nothing ever replaces a saved verdict.
 const UNJUDGED = { $in: ['queued', 'running'] };
@@ -96,31 +97,38 @@ async function judgeSubmission(job: Pick<Job<SubmissionJobData>, 'data' | 'times
   return { verdict };
 }
 
-// A round is one job with all its attempts. Rounds are at least a minute apart (api/src/reconciler.ts),
-// so a short outage of Docker or storage doesn't use them up.
+// A round is one job with all its attempts. Rounds are at least a minute apart (api/src/reconciler.ts).
 const MAX_FAILED_ROUNDS = 3;
+// An outage of Docker or storage can use up the rounds of every waiting submission within minutes. So
+// JE also needs the submission to be this old, unless the submission itself seems to be the cause.
+const JUDGE_ERROR_MIN_AGE_MS = readLimits().judgeErrorMinAgeMs;
 
 /**
  * For the worker's 'failed' event, which fires for every failed attempt. Once BullMQ has given up on
  * the job, counts the round and sets the submission back to 'queued', for the reconciler to queue it
- * again. After the last round it gets JE instead, so that it can't fail forever.
+ * again. A submission that keeps failing gets JE in the end, so that it can't go on forever: after
+ * MAX_FAILED_ROUNDS if this job crashed its workers, otherwise also not before JUDGE_ERROR_MIN_AGE_MS.
  *
  * The reconciler may already have queued it again by then, since the job is gone before this runs.
  * That is harmless: the count is right either way, and a verdict of that new job is kept.
  */
 export async function requeueAfterFinalFailure(
-  job: Pick<Job<SubmissionJobData>, 'data' | 'finishedOn'> | undefined,
+  job: Pick<Job<SubmissionJobData>, 'data' | 'finishedOn' | 'deferredFailure'> | undefined,
 ): Promise<void> {
   // BullMQ sets finishedOn only when a job won't be retried. Unlike comparing attemptsMade with
   // attempts, this also covers a job failed for stalling too often: one that crashes its worker.
   if (!job?.finishedOn) return;
   const { submissionId } = job.data;
+  // How BullMQ marks a job that stalled too often. It then fails it without running it again.
+  const crashedWorker = Boolean(job.deferredFailure);
   try {
     const failedRounds = { $add: [{ $ifNull: ['$failedRounds', 0] }, 1] };
+    const oldEnough = crashedWorker || { $gte: [{ $subtract: ['$$NOW', '$createdAt'] }, JUDGE_ERROR_MIN_AGE_MS] };
+    const giveUp = { $and: [{ $gte: [failedRounds, MAX_FAILED_ROUNDS] }, oldEnough] };
     // One atomic update, so that no round is lost or counted twice.
     const submission = await Submission.findOneAndUpdate(
       { _id: submissionId, status: UNJUDGED },
-      [{ $set: { failedRounds, status: { $cond: [{ $gte: [failedRounds, MAX_FAILED_ROUNDS] }, 'JE', 'queued'] }, updatedAt: '$$NOW' } }],
+      [{ $set: { failedRounds, status: { $cond: [giveUp, 'JE', 'queued'] }, updatedAt: '$$NOW' } }],
       { new: true },
     );
     if (!submission) return;
@@ -128,7 +136,7 @@ export async function requeueAfterFinalFailure(
       logger.warn({ submissionId, failedRounds: submission.failedRounds }, 'judging gave up, submission set back to queued');
       return;
     }
-    logger.error({ submissionId }, 'judging gave up for good, submission set to JE');
+    logger.error({ submissionId, failedRounds: submission.failedRounds, crashedWorker }, 'judging gave up for good, submission set to JE');
     await redisClient.publish('ch:verdicts', JSON.stringify({ submissionId, userId: submission.userId.toString(), verdict: 'JE' }));
     await recordVerdict('JE');
   } catch (err) {

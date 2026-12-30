@@ -31,6 +31,7 @@ const TIME_LIMITS = [
   ['COMPILE_WALL_LIMIT_MS', 'compileWallLimitMs', 60_000, 86_400_000],
   ['WALL_LIMIT_FACTOR', 'wallLimitFactor', 3, 1_000],
   ['WALL_LIMIT_EXTRA_MS', 'wallLimitExtraMs', 2_000, 86_400_000],
+  ['JUDGE_ERROR_MIN_AGE_MS', 'judgeErrorMinAgeMs', 900_000, 86_400_000],
 ] as const;
 
 describe('readLimits', () => {

@@ -4,14 +4,14 @@
 //
 //   npm run verify:scaling                         everything, about four minutes
 //   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, pageCache, fanout, sockets, edits, reconciler,
-//                                                  contestList, realJudge, testFiles
+//                                                  contestList, judgeOutage, realJudge, testFiles
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
 //
 // Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge and
 // testFiles, which need the judge image. Only judging: the queue, the job, the verdict and the scoring are the real code.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { join, resolve } from 'node:path';
@@ -682,22 +682,77 @@ async function startRedis(): Promise<void> {
 
 const RECONCILE_MS = 2_000; // interval and minimum age; a minute in production
 
+/** Their statuses, each with its number of failed rounds, if any. */
+async function statusOf(ids: string[]): Promise<string[]> {
+  const docs = await Submission.find({ _id: { $in: ids } }).select('status failedRounds').lean();
+  return docs.map((doc) => `${doc.status}${doc.failedRounds || ''}`);
+}
+
+/** Only in MongoDB, as when Redis was down. By default from minute 5 of the contest. Counts as lost at once. */
+async function insertLost(contest: TestContest, users: string[], code: object, createdAt = contest.startAt + 5 * MINUTE): Promise<string[]> {
+  const docs = await Submission.insertMany(users.map((userId) => ({
+    userId, problemId: contest.problems[0], contestId: contest.id, code: JSON.stringify(code), language: 'cpp',
+    idempotencyKey: randomUUID(), createdAt: new Date(createdAt), updatedAt: new Date(contest.startAt),
+  })));
+  return docs.map((doc) => doc.id as string);
+}
+
+/** Runs `body` with one attempt per job queued by this script: the backoff between attempts takes 15 s. */
+async function withSingleAttempts(body: () => Promise<void>): Promise<void> {
+  const options = (queue.submissionsQueue as unknown as { jobsOpts: { attempts: number } }).jobsOpts;
+  options.attempts = 1;
+  try {
+    await body();
+  } finally {
+    options.attempts = 3;
+  }
+}
+
+/** Everything judging needs is down for "6 minutes". Every time is 1/30 of production, as RECONCILE_MS is. */
+async function judgeOutage(): Promise<void> {
+  const { requeueLostSubmissions } = await import('../api/src/reconciler.js');
+  const [outageMs, minAgeMs] = [6 * MINUTE / 30, 15 * MINUTE / 30];
+  const workers = await startWorkers(true, { JUDGE_ERROR_MIN_AGE_MS: String(minAgeMs) });
+  const outage = join(workDir, 'outage');
+  writeFileSync(outage, '');
+
+  const contest = await createContest(1);
+  const [unlucky, ...users] = await createUsers(51);
+  await redis.set('reconciler:lock', 'verify-scaling', { PX: 60_000 }); // this script reconciles for now
+  const startedAt = Date.now();
+  const waiting = await insertLost(contest, users, { verdict: 'AC', outage }, startedAt);
+  const [hopeless] = await insertLost(contest, [unlucky], { verdict: 'THROW' }, startedAt);
+  await withSingleAttempts(async () => {
+    while (Date.now() - startedAt < outageMs) {
+      await requeueLostSubmissions(RECONCILE_MS);
+      await sleep(RECONCILE_MS);
+    }
+  });
+  await allJudged();
+  const during = await Submission.find({ _id: { $in: waiting } }).select('status failedRounds').lean();
+  const rounds = during.map((doc) => doc.failedRounds);
+  const [hopelessDuring] = await statusOf([hopeless]);
+
+  rmSync(outage);
+  await redis.del('reconciler:lock'); // from here on the APIs do it, with normal jobs
+  await until('the waiting submissions to be judged', async () => (await statusOf(waiting)).every((status) => /^(AC|JE)/.test(status)));
+  const after = await statusOf(waiting);
+  check('6-minute judge outage (at 1/30 of the time): at least 3 failed rounds but no JE, and every submission is judged afterwards',
+    Math.min(...rounds) >= 3 && during.every((doc) => doc.status === 'queued') && after.every((status) => status.startsWith('AC')),
+    { submissions: after.length, failedRounds: [Math.min(...rounds), Math.max(...rounds)], judged: after.filter((status) => status.startsWith('AC')).length });
+
+  await until('the hopeless submission to get JE', async () => (await statusOf([hopeless]))[0].startsWith('JE'), 90_000);
+  const { createdAt, updatedAt, failedRounds } = await Submission.findById(hopeless).orFail();
+  const ageMs = updatedAt.getTime() - createdAt.getTime();
+  check('submission that always fails: still queued after 3 rounds, JE once it is 15 minutes old (at 1/30 of the time)',
+    /^queued([3-9]|\d\d)$/.test(hopelessDuring) && ageMs >= minAgeMs, { during: hopelessDuring, ageMs, minAgeMs, failedRounds });
+  await stopAll(workers);
+}
+
 /** Submissions whose job is lost or keeps failing. The two APIs reconcile every RECONCILE_MS here. */
 async function reconciler(): Promise<void> {
   const { requeueLostSubmissions } = await import('../api/src/reconciler.js');
-  const statusOf = async (ids: string[]) => {
-    const docs = await Submission.find({ _id: { $in: ids } }).select('status failedRounds').lean();
-    return docs.map((doc) => `${doc.status}${doc.failedRounds || ''}`);
-  };
   const count = (values: string[]) => Object.fromEntries([...new Set(values)].map((v) => [v, values.filter((x) => x === v).length]));
-  /** Only in MongoDB, as when Redis was down. Dated back, so that it counts as lost at once. */
-  const insertLost = async (contest: TestContest, users: string[], verdict: string, minute = 5) => {
-    const docs = await Submission.insertMany(users.map((userId) => ({
-      userId, problemId: contest.problems[0], contestId: contest.id, code: JSON.stringify({ verdict }), language: 'cpp',
-      idempotencyKey: randomUUID(), createdAt: new Date(contest.startAt + minute * MINUTE), updatedAt: new Date(contest.startAt),
-    })));
-    return docs.map((doc) => doc.id as string);
-  };
   let workers = await startWorkers(true, { SLOW_FAILURES: '1' });
 
   // Waiting for longer than RECONCILE_MS, so every pass finds most of these unjudged.
@@ -713,7 +768,7 @@ async function reconciler(): Promise<void> {
   // While this script holds the lock, neither API may work.
   const locked = await createContest(1);
   await redis.set('reconciler:lock', 'verify-scaling', { PX: 60_000 });
-  const [lost] = await insertLost(locked, await createUsers(1), 'AC');
+  const [lost] = await insertLost(locked, await createUsers(1), { verdict: 'AC' });
   await sleep(3 * RECONCILE_MS);
   const [whileLocked] = await statusOf([lost]);
   await redis.del('reconciler:lock');
@@ -732,16 +787,13 @@ async function reconciler(): Promise<void> {
     const { submissionId, verdict } = JSON.parse(message) as { submissionId: string; verdict: string };
     if (verdict === 'JE') announced.add(submissionId);
   });
-  const options = (queue.submissionsQueue as unknown as { jobsOpts: { attempts: number } }).jobsOpts;
-  options.attempts = 1; // without the backoff between attempts, which would make this take minutes
-  const failed = await insertLost(failing, failingUsers, 'THROW');
+  const failed = await insertLost(failing, failingUsers, { verdict: 'THROW' }); // old enough for JE
   let overlaps = 0;
-  await until('every submission to get JE', async () => {
+  await withSingleAttempts(() => until('every submission to get JE', async () => {
     // 'running' without a job: BullMQ has given up, requeueAfterFinalFailure hasn't finished.
     overlaps += (await requeueLostSubmissions(0)).filter(({ status }) => status === 'running').length;
     return (await Submission.countDocuments({ _id: { $in: failed }, status: { $ne: 'JE' } })) === 0;
-  }, 60_000);
-  options.attempts = 3;
+  }, 60_000).then(() => {}));
   await allJudged();
   await sleep(2 * RECONCILE_MS); // time for another round, if there were one
   const results = count(await statusOf(failed));
@@ -796,7 +848,7 @@ async function reconciler(): Promise<void> {
     });
   };
   const crashing = await createContest(1);
-  const [crasher] = await insertLost(crashing, await createUsers(1), 'CRASH');
+  const [crasher] = await insertLost(crashing, await createUsers(1), { verdict: 'CRASH' }, Date.now()); // far younger than 15 minutes
   keepRunning();
   try {
     await until('the crashing submission to get JE', async () => (await statusOf([crasher]))[0].startsWith('JE'), 120_000);
@@ -806,7 +858,7 @@ async function reconciler(): Promise<void> {
   const [status] = await statusOf([crasher]);
   const settled = crashes;
   await stopAll([...processes].filter((child) => child.spawnargs.some((arg) => arg.endsWith('worker/src/index.ts'))));
-  check('submission that crashes its worker every time ends as JE, not in an endless loop', status === 'JE3' && settled <= 9, { status, crashes: settled });
+  check('submission that crashes its worker every time: JE after 3 rounds, without waiting for the 15 minutes', status === 'JE3' && settled <= 9, { status, crashes: settled });
 }
 
 /** The contest list finds the user's registrations without loading everyone's. */
@@ -899,7 +951,7 @@ async function realJudge(): Promise<void> {
 
 async function main(): Promise<void> {
   const only = arg('only')?.split(',');
-  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, contestList, reconciler, realJudge, testFiles };
+  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, contestList, judgeOutage, reconciler, realJudge, testFiles };
   const unknown = only?.filter((name) => !(name in groups));
   if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
   const wanted = (name: string) => !only || only.includes(name);
@@ -927,10 +979,11 @@ async function main(): Promise<void> {
       for (const group of fakeJudged) if (wanted(group.name)) await group();
       await stopAll(workers);
     }
-    if (wanted('reconciler')) {
+    if (wanted('judgeOutage') || wanted('reconciler')) {
       await stopAll(apis);
       apis = await startApis({ RECONCILE_INTERVAL_MS: String(RECONCILE_MS) });
-      await reconciler();
+      if (wanted('judgeOutage')) await judgeOutage();
+      if (wanted('reconciler')) await reconciler();
     }
     if (wanted('realJudge') || wanted('testFiles')) {
       const workers = await startWorkers(false);

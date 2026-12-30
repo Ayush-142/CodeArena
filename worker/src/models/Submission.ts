@@ -11,7 +11,7 @@ const submissionSchema = new Schema(
     code: { type: String, required: true },
     language: { type: String, required: true, enum: ['cpp'] },
     status: { type: String, required: true, enum: VERDICTS, default: 'queued' },
-    // How often judging gave up on it, after all retries of a job. At 3 it gets JE.
+    // How often judging gave up on it, after all retries of a job. Used to decide on JE.
     failedRounds: { type: Number, default: 0 },
     failedTestIndex: { type: Number },
     execTimeMs: { type: Number },

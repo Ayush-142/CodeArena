@@ -127,9 +127,10 @@ for the full reasoning and the alternative that was rejected.
 
 - **A submission can't get lost** (§5, §11) — MongoDB decides what must be judged. Once a minute, one
   API instance queues every submission that has no verdict and no job again, for example after a Redis
-  outage. The job's ID is the submission's, so none is queued twice. If judging fails for good in three
-  rounds, or keeps crashing the worker, the submission gets `JE` ("Judge error, not your fault"), which
-  never counts in a contest.
+  outage. The job's ID is the submission's, so none is queued twice. A submission that crashes its worker in
+  three rounds gets `JE` ("Judge error, not your fault"). If judging fails in any other way, that also
+  takes 15 minutes (`JUDGE_ERROR_MIN_AGE_MS`), so a shorter outage of Docker or storage only delays
+  verdicts. `JE` never counts in a contest.
 
 - **Test files are cached by content** (§6) — seeding stores each file's SHA-256 in the problem. The
   worker keeps files on disk under that hash and checks them after download, so a judged submission needs

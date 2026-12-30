@@ -2,17 +2,18 @@
 // so that hundreds of verdicts can arrive in a chosen order without compiling anything. Everything
 // else in the worker is the real code. The "source code" of a submission is JSON: the verdict, and
 // either how long judging takes or a moment (ms since the epoch) at which it ends. Instead of a verdict,
-// THROW makes judging fail, and CRASH ends the worker.
+// THROW makes judging fail, and CRASH ends the worker. Judging also fails while the file `outage` exists.
 //
 // Also lets the script hold back one score update just before it writes, while it has the lock: the
 // next one in a contest for which the Redis key test:pause:{id} exists waits for test:resume:{id}.
 import { registerHooks } from 'node:module';
 
-const FAKE_JUDGE = `export async function judge(code) {
-  const { verdict, delayMs = 0, at = 0 } = JSON.parse(code);
+const FAKE_JUDGE = `import { existsSync } from 'node:fs';
+export async function judge(code) {
+  const { verdict, delayMs = 0, at = 0, outage } = JSON.parse(code);
   if (verdict === 'CRASH') process.exit(1);
   await new Promise((resolve) => setTimeout(resolve, Math.max(delayMs, at - Date.now())));
-  if (verdict === 'THROW') throw new Error('the judge failed');
+  if (verdict === 'THROW' || (outage && existsSync(outage))) throw new Error('the judge failed');
   return { verdict, execTimeMs: 1 };
 }`;
 

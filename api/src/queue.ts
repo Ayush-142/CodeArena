@@ -26,7 +26,7 @@ const connection = { url: process.env.REDIS_URL || 'redis://127.0.0.1:6379', ena
 
 // Retries cover infrastructure failures only (Docker, MinIO or Mongo briefly unavailable): every
 // verdict, including CE and RE, is a successful job. After the last attempt the worker sets the
-// submission back to 'queued' and the reconciler queues it again, up to three times
+// submission back to 'queued' and the reconciler queues it again, until it is judged or gets JE
 // (worker/src/submissionJob.ts, reconciler.ts).
 //
 // Finished jobs are removed: BullMQ ignores an add() whose ID exists, so a failed one that was kept

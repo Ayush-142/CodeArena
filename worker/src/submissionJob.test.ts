@@ -14,13 +14,30 @@ type Filter = { _id: string; status: { $in: string[] } };
 vi.mock('./models/Submission.js', () => ({
   Submission: { findById: async () => ({ ...mocks.submission }), findOneAndUpdate: mocks.update },
 }));
-/** Like MongoDB, with the one update pipeline that is used worked out by hand. */
+/** The few aggregation operators that the code uses. */
+function evaluate(expr: unknown, doc: Record<string, unknown>): unknown {
+  if (expr === '$$NOW') return new Date();
+  if (typeof expr === 'string' && expr.startsWith('$')) return doc[expr.slice(1)];
+  if (typeof expr !== 'object' || expr === null) return expr;
+  const [[operator, args]] = Object.entries(expr) as [string, unknown[]][];
+  const [x, y, z] = args.map((arg) => evaluate(arg, doc)) as number[];
+  switch (operator) {
+    case '$add': return x + y;
+    case '$subtract': return x - y;
+    case '$ifNull': return x ?? y;
+    case '$gte': return x >= y;
+    case '$and': return x && y;
+    case '$cond': return x ? y : z;
+    default: throw new Error(`${operator} is not supported here`);
+  }
+}
+/** Like MongoDB: a pipeline's stage reads the document as it was before it. */
 async function update(filter: Filter, change: object[] | { $set: object }) {
   const doc = mocks.submission;
   if (!filter.status.$in.includes(doc.status as string)) return null;
   if (Array.isArray(change)) {
-    doc.failedRounds = ((doc.failedRounds as number) ?? 0) + 1;
-    doc.status = (doc.failedRounds as number) >= 3 ? 'JE' : 'queued';
+    const { $set } = change[0] as { $set: object };
+    Object.assign(doc, Object.fromEntries(Object.entries($set).map(([key, expr]) => [key, evaluate(expr, doc)])));
   } else {
     Object.assign(doc, change.$set);
   }
@@ -125,6 +142,39 @@ describe('requeueAfterFinalFailure', () => {
     expect(seen).toEqual([['queued', 1], ['queued', 2], ['JE', 3]]);
     expect(mocks.publish).toHaveBeenCalledWith('ch:verdicts', JSON.stringify({ submissionId: 's1', userId: 'u1', verdict: 'JE' }));
     expect(mocks.recordVerdict).toHaveBeenCalledWith('JE');
+  });
+
+  const MINUTE = 60_000;
+  /** Fails a round at each of these ages (in minutes) and returns the status after each. */
+  async function failAt(minutes: number[], how: object = failed): Promise<unknown[]> {
+    vi.useFakeTimers();
+    try {
+      const createdAt = (mocks.submission.createdAt as Date).getTime();
+      const seen = [];
+      for (const minute of minutes) {
+        vi.setSystemTime(createdAt + minute * MINUTE);
+        await requeueAfterFinalFailure(how as typeof failed);
+        seen.push(mocks.submission.status);
+      }
+      return seen;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('gives no JE before the submission is 15 minutes old, however many rounds failed', async () => {
+    expect(await failAt([1, 2, 3, 4, 5, 6, 14.99, 15])).toEqual([...Array(7).fill('queued'), 'JE']);
+    expect(mocks.submission.failedRounds).toBe(8);
+    expect(mocks.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives no JE before the third round, however old the submission is', async () => {
+    expect(await failAt([60, 61, 62])).toEqual(['queued', 'queued', 'JE']);
+  });
+
+  it('gives JE after 3 rounds at any age if the job crashed its workers', async () => {
+    const crashed = { ...failed, deferredFailure: 'job stalled more than allowable limit' };
+    expect(await failAt([1, 2, 3], crashed)).toEqual(['queued', 'queued', 'JE']);
   });
 
   it('counts a round that failed before the submission was set to running', async () => {

@@ -39,6 +39,7 @@ export function readLimits(env: NodeJS.ProcessEnv = process.env) {
     compileWallLimitMs: positiveIntEnv('COMPILE_WALL_LIMIT_MS', 60_000, env, DAY_SECONDS * 1000),
     wallLimitFactor: positiveIntEnv('WALL_LIMIT_FACTOR', 3, env, MAX_WALL_LIMIT_FACTOR),
     wallLimitExtraMs: positiveIntEnv('WALL_LIMIT_EXTRA_MS', 2_000, env, DAY_SECONDS * 1000),
+    judgeErrorMinAgeMs: positiveIntEnv('JUDGE_ERROR_MIN_AGE_MS', 15 * 60_000, env, DAY_SECONDS * 1000),
     maxStdoutBytes: positiveIntEnv('MAX_STDOUT_BYTES', 1024 * 1024, env),
     maxBinaryBytes: positiveIntEnv('MAX_BINARY_BYTES', 64 * 1024 * 1024, env),
   };
