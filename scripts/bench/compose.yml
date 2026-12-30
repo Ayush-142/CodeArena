@@ -30,7 +30,8 @@ services:
       retries: 20
 
   minio:
-    image: minio/minio:RELEASE.2025-04-08T15-41-24Z
+    # Same image as docker-compose.yml.
+    image: pgsty/silo:RELEASE.2026-12-26T00-00-00Z@sha256:4689ceceda2aa0fd266c3c25036442a5c3af47abff78598a29c6df567c0942b8
     mem_limit: 512m
     command: server /data
     volumes: ['minio-data:/data']

@@ -8,12 +8,13 @@ generate or look up is called out explicitly with the exact command to produce i
 **Status:** the Azure VM this was originally used on no longer exists, so there is currently no live
 deployment. This is the runbook for creating one.
 
-> **Known problem (December 2026):** MinIO removed `minio/minio` from Docker Hub, so the deployment below works
-> only on a machine that already has the image. It needs replacing in `docker-compose.yml`,
-> `docker-compose.prod.yml` and `scripts/bench/compose.yml`.
+> **Object storage:** MinIO removed `minio/minio` from Docker Hub in 2026, so the stack uses
+> [`pgsty/silo`](https://hub.docker.com/r/pgsty/silo), a maintained fork of it, pinned by tag and
+> digest. The compose service is still called `minio` and is configured with the same `MINIO_*`
+> variables. Silo reads an existing `minio-data` volume as it is; back the volume up before switching.
 
 **Target:** Azure B2s (2 vCPU / 4GB RAM), Ubuntu 24.04 LTS, amd64, public IP already provisioned.
-Everything (frontend, api, worker, Redis, Mongo, MinIO, Caddy) runs on this one VM via Docker
+Everything (frontend, api, worker, Redis, Mongo, Silo, Caddy) runs on this one VM via Docker
 Compose — see `docker-compose.prod.yml` and ARCHITECTURE.md §12 for why a single VM is the right
 call at this scale, and what changes first if it stops being enough.
 
@@ -49,7 +50,7 @@ Remove or deny any other inbound rule Azure's default NSG may have created (e.g.
 `Any`-source SSH rule) — tighten 22 to your current IP specifically if your ISP gives you a
 stable-enough address; re-add if it changes and you get locked out.
 
-No other ports need to be open — Mongo (27017), Redis (6379), MinIO (9000), the api (3001), and
+No other ports need to be open — Mongo (27017), Redis (6379), Silo (9000), the api (3001), and
 the frontend (3000) are only reachable on the compose-internal Docker network, never the host's
 public interface (see `docker-compose.prod.yml` — only the `caddy` service publishes ports).
 
@@ -355,7 +356,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.production --profile j
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
-**Full stop** (keeps volumes — Mongo/MinIO/Caddy cert data survive):
+**Full stop** (keeps volumes — Mongo/Silo/Caddy cert data survive):
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production down
 ```

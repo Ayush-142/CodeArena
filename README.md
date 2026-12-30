@@ -56,7 +56,7 @@ already wired up.)_
                 │          │                 └──────┬───────┘
                 ▼          ▼                        │ reads
          ┌─────────────────────┐          ┌────────────────┐
-         │      MongoDB         │          │   MinIO (S3)   │
+         │      MongoDB         │          │   Silo (S3)    │
          │  users, problems,    │          │ test case files│
          │  submissions,        │          └────────────────┘
          │  contests, hints     │
@@ -216,10 +216,6 @@ Raw output: `scripts/results/k6-ceiling-2026-07-15.txt` (the OOM diagnosis) and
 
 ## Run it locally
 
-> **Known problem (December 2026):** MinIO removed `minio/minio` from Docker Hub, so
-> `docker compose up` and the benchmark work only on a machine that already has the image. It needs
-> replacing in `docker-compose.yml`, `docker-compose.prod.yml` and `scripts/bench/compose.yml`.
-
 You need Node 22, Docker, and ports 3000, 3001, 6379, 9000, 9001 and 27017 free.
 
 ```bash
@@ -227,7 +223,7 @@ npm install
 cp api/.env.example api/.env
 cp worker/.env.example worker/.env
 cp frontend/.env.example frontend/.env.local
-docker compose up -d          # Mongo, Redis, MinIO
+docker compose up -d          # Mongo, Redis, Silo (S3 storage)
 docker build -f worker/judge/Dockerfile -t codearena-judge:12-bookworm .   # the judge sandbox image
 npm run seed                  # 7 problems, demo users, 2 demo contests
 ```
@@ -245,7 +241,7 @@ design-system reference. AI hints need a real `GEMINI_API_KEY` in `api/.env`; ev
 without one. `docker compose down` stops the databases.
 
 After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes a
-couple of minutes and needs only the judge image, no Mongo/Redis/MinIO):
+couple of minutes and needs only the judge image, no Mongo/Redis/storage):
 
 ```bash
 npm run verify:sandbox --workspace worker
