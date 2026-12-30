@@ -120,18 +120,38 @@ The architecture is deliberately built so scaling out is a deployment change, no
 full 10x/100x/beyond story. It was previously deployed on a single Azure B2s VM (2 vCPU / 4GB RAM)
 running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
 
-### Local before/after: judge worker
+### Before/after: judge worker
 
-**No reliable result yet.** `npm run benchmark:local` compares the worker from before the
-reusable sandbox (A) with the current one at concurrency 1 (B) and 2 (C). The first full attempt, on 2026-12-30, stopped after 6 of 9
-runs. The laptop was short of memory, one run of A was invalid, and C alone ranged from 8.6 to 14.9
-verdicts/min between rounds, so the numbers don't support a conclusion about any of the setups.
+Reusing one run container per submission cut the time to judge the same 30 submissions by 46%, and
+by 58% with two judged at once (median of 5 rounds; the order held in every round).
 
-Machine: AMD Ryzen 5 7530U, 7.3 GB RAM, Windows 11 Home; Docker Desktop 29.6.1 (WSL2) with 12 CPUs
-and 3.5 GB.
+| Worker | 30 submissions, median (range) | Verdicts/min | Time per correct submission, median |
+|---|---|---|---|
+| A: before (`27f7461`), one at a time | 99.9 s (99.2 - 105.4) | 18.0 | 3.8 s |
+| B: current, `JUDGE_CONCURRENCY=1` | 54.1 s (53.5 - 54.7) | 33.3 | 1.7 s |
+| C: current, `JUDGE_CONCURRENCY=2` | 42.2 s (41.9 - 43.5) | 42.6 | 2.8 s |
 
-Raw output, including the invalid run:
-`scripts/results/local-benchmark-2026-12-30-incomplete.txt`
+- **C trades latency for throughput.** It finishes the batch 22% sooner than B, but each submission
+  takes longer to judge (2.8 s against 1.7 s) because two share the machine's 2 cores. Time per
+  submission excludes waiting in the queue.
+- **Synthetic 50-test problem:** 3 correct submissions took a median of 86.5 s on A and 19.3 s on B,
+  78% less. The problem was generated to show the cost per test and doesn't represent typical
+  submissions. C was not run on it.
+- **One false verdict, from the old worker:** A gave a correct synthetic submission RE on test 39, so
+  that round is left out of the synthetic comparison (4 of 5 rounds remain). B and C gave no wrong
+  verdicts, and no run failed.
+
+Machine: GitHub Codespace, 2 cores of an AMD EPYC 7763, 8 GB RAM, no swap; Docker 29.10.2, Node 22.
+
+Method: `npm run benchmark:small` on 2026-12-30. Each run judges the same 21 AC, 6 WA and 3 TLE
+submissions in the same order, all queued before the worker starts, and is timed from the first job
+start to the last verdict. After one warm-up each, the setups ran 5 rounds in rotated order. All three
+used the same judge image and problems.
+
+Raw results: [summary](scripts/results/small-benchmark-2026-12-30.md) with every run and step timings,
+and [JSON](scripts/results/small-benchmark-2026-12-30.json).
+
+An earlier `benchmark:local` attempt on a laptop short of memory was [incomplete](scripts/results/local-benchmark-2026-12-30-incomplete.txt) and supports no conclusion.
 
 ### Historical results from the former Azure VM
 
@@ -140,7 +160,7 @@ exists: the judge pipeline under sustained submission load, the C++ compile step
 the read path (pages + API) pushed to its breaking point. Raw output for every number below is
 saved under `scripts/results/`.
 
-> **Don't compare these with the local results above.** The hardware is different, and the judge
+> **Don't compare these with the before/after results above.** The hardware is different, and the judge
 > figures (sections 1 and 2) are from before the worker reused one run container per submission.
 
 #### 1. Judge pipeline (submit → verdict)
@@ -268,13 +288,13 @@ memory makes the results noise.
 `benchmark:small` needs no API or bots: it queues the same 30 submissions for the old worker and for
 this one at concurrency 1 and 2, in 5 rounds, then compares old and new on a synthetic 50-test
 problem. It saves after every run; after a Ctrl+C, the same command continues where it stopped. It
-needs 2 GB of available memory before each run and a clean checkout of what it measures.
+needs 2 GB of available memory before each run and a clean checkout of what it measures. The full
+benchmark takes about 35 minutes on a 2-core Codespace.
 
 ### GitHub Codespaces
 
-`.devcontainer/` provides Node 22 and a Docker daemon on a 2-core / 8 GB machine. It has
-not been tested on Codespaces itself. Locally, the container starts with the Dev Containers CLI and
-the app runs in it as described above; the benchmark has not been run in it.
+`.devcontainer/` provides Node 22 and a Docker daemon on a 2-core / 8 GB machine. The dev container
+and `benchmark:small` both work on Codespaces; the before/after results above were measured there.
 
 ## Docs
 
