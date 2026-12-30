@@ -5,8 +5,16 @@ deployment. Written to be executed **verbatim, in order**, over SSH — no step 
 your Azure account or your VM's IP. Every value you need to
 generate or look up is called out explicitly with the exact command to produce it.
 
+**Status:** the Azure VM this was originally used on no longer exists, so there is currently no live
+deployment. This is the runbook for creating one.
+
+> **Object storage:** MinIO removed `minio/minio` from Docker Hub in 2026, so the stack uses
+> [`pgsty/silo`](https://hub.docker.com/r/pgsty/silo), a maintained fork of it, pinned by tag and
+> digest. The compose service is still called `minio` and is configured with the same `MINIO_*`
+> variables. Silo reads an existing `minio-data` volume as it is; back the volume up before switching.
+
 **Target:** Azure B2s (2 vCPU / 4GB RAM), Ubuntu 24.04 LTS, amd64, public IP already provisioned.
-Everything (frontend, api, worker, Redis, Mongo, MinIO, Caddy) runs on this one VM via Docker
+Everything (frontend, api, worker, Redis, Mongo, Silo, Caddy) runs on this one VM via Docker
 Compose — see `docker-compose.prod.yml` and ARCHITECTURE.md §12 for why a single VM is the right
 call at this scale, and what changes first if it stops being enough.
 
@@ -42,7 +50,7 @@ Remove or deny any other inbound rule Azure's default NSG may have created (e.g.
 `Any`-source SSH rule) — tighten 22 to your current IP specifically if your ISP gives you a
 stable-enough address; re-add if it changes and you get locked out.
 
-No other ports need to be open — Mongo (27017), Redis (6379), MinIO (9000), the api (3001), and
+No other ports need to be open — Mongo (27017), Redis (6379), Silo (9000), the api (3001), and
 the frontend (3000) are only reachable on the compose-internal Docker network, never the host's
 public interface (see `docker-compose.prod.yml` — only the `caddy` service publishes ports).
 
@@ -95,7 +103,7 @@ docker compose version   # confirm the compose plugin is present
 ### B3. Clone the repo
 
 ```bash
-git clone https://github.com/Ayush-142/online-judge.git codearena
+git clone https://github.com/Ayush-142/CodeArena.git codearena
 cd codearena
 ```
 
@@ -278,25 +286,51 @@ See DEMO.md for the full narrated walkthrough this fits into.
 
 ---
 
-## Acceptance / load test (produces README.md's "Measured performance" numbers)
+## Acceptance / load test
 
-`simulate-contest.ts --load` is a **separate mode from the demo above** — it deliberately
-saturates the judge queue with a sustained submission rate to measure real throughput/latency
-under load, and prints a 6-row summary table at the end. Run it once against the deployed VM
-after B7/B8, before the first real demo, and paste its output directly into README.md's
-"Measured performance" table (the columns are field-for-field identical — no unit conversion or
-derivation needed). **Never run this during a live audience demo** — it's an acceptance-test
-tool, not a demo feature, and will visibly slow down anything else hitting the same worker while
-it runs.
+`simulate-contest.ts --load` is a **separate mode from the demo above**: 15 bots with 3 submissions
+in flight each saturate the judge queue for 5 minutes, and it prints throughput, latency, queue
+depth and drain time. It produced the historical VM figures in README.md. **Never run it during a
+live audience demo**, since it slows down everything else using the same worker.
 
-```bash
-docker compose -f docker-compose.prod.yml --env-file .env.production exec \
-  -e BASE_URL=http://localhost:3001 -e LOAD_BOT_COUNT=15 -e LOAD_DURATION_MINUTES=5 \
-  api node api/dist/scripts/simulate-contest.js --load
-```
+To compare two versions of the worker you don't need a VM: use `npm run benchmark:local` (see
+README.md).
 
-Cleans up its own bot accounts automatically when it finishes — no separate `--cleanup` needed
-afterward (unlike the demo-mode bots above).
+It runs from **a checkout on your own machine** (`npm install` first), not inside the `api`
+container: that image doesn't include the solutions it submits (`scripts/solutions/`).
+
+1. On the VM, schedule the demo contest far enough ahead to create the bots. This deletes that
+   contest's submissions and every user whose handle starts with `bot`. Then print Redis's address
+   on the Docker network, since its port isn't published:
+
+   ```bash
+   docker compose -f docker-compose.prod.yml --env-file .env.production exec \
+     -e DEMO_CONTEST_START_OFFSET_MINUTES=30 -e DEMO_CONTEST_WINDOW_MINUTES=60 \
+     api node api/dist/scripts/reset-demo-contest.js
+   docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+     $(docker compose -f docker-compose.prod.yml --env-file .env.production ps -q redis)
+   ```
+
+2. On your machine, open a tunnel to that address, used only to read the queue depth. Leave it
+   running:
+
+   ```bash
+   ssh -N -L 6390:<redis-address>:6379 <your-user>@<vm-public-ip>
+   ```
+
+3. In a second terminal (bash), create the bots, then start the load test before the contest
+   starts. Creating 15 bots takes over 15 minutes because of the login rate limit. The load test
+   registers them and waits for the start by itself:
+
+   ```bash
+   export BASE_URL=https://<subdomain>.duckdns.org
+   npx tsx scripts/seed-bots.ts
+   OFFICIAL_BOT_OFFSET=0 REDIS_TUNNEL_URL=redis://127.0.0.1:6390 npm run simulate-contest -- --load
+   ```
+
+The bots are kept for reuse, and their session tokens are saved in `scripts/bot-tokens.json`
+(gitignored). Resetting the demo contest again removes them from the server; `seed-bots.ts` notices
+and recreates them.
 
 Load-test bots accumulate submission history against the hourly rate cap; re-runs must use a
 fresh bot pool (or wait out the window), and client pacing must clear the submission rate floor
@@ -322,7 +356,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.production --profile j
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
-**Full stop** (keeps volumes — Mongo/MinIO/Caddy cert data survive):
+**Full stop** (keeps volumes — Mongo/Silo/Caddy cert data survive):
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production down
 ```

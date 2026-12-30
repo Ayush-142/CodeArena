@@ -1,0 +1,2 @@
+# Applied to a checkout with LF line endings by scripts/step-timings.ts, also on Windows.
+*.patch text eol=lf

@@ -66,7 +66,9 @@ services:
       start_period: 30s
 
   minio:
-    image: minio/minio:RELEASE.2025-04-08T15-41-24Z
+    # Silo, a maintained fork of MinIO (which no longer publishes images). Reads MINIO_* variables and
+    # existing MinIO volumes.
+    image: pgsty/silo:RELEASE.2026-12-26T00-00-00Z@sha256:4689ceceda2aa0fd266c3c25036442a5c3af47abff78598a29c6df567c0942b8
     restart: unless-stopped
     # Confirmed root cause (real incident on the deployed VM, not theoretical): 256m was below
     # minio's actual working set, so it was constantly evicting/refetching its own page cache
@@ -130,6 +132,10 @@ services:
       dockerfile: worker/Dockerfile
     restart: unless-stopped
     mem_limit: 512m
+    # On SIGTERM the worker finishes its active jobs before exiting (worker/src/index.ts). Worst
+    # case today is ~35s: a 20s compile timeout plus 6 tests near a 2s limit. 2m leaves room for
+    # a slow box and larger test suites; an idle worker still stops immediately.
+    stop_grace_period: 2m
     networks: [codearena]
     env_file:
       - ./worker/.env.production

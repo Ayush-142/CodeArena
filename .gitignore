@@ -18,5 +18,10 @@ PROJECT_GUIDE.md
 INTERVIEW_GUIDE.md
 ARCHITECTURE.md
 BUGLOG.md
-ssh -N -i "C:\Users\BIT\Downloads\CodeArena_key.pem" -L 6379:localhost:6379 Ayush@98.70.24.7
-ssh -i C:\Users\BIT\Downloads\CodeArena_key.pem Ayush@98.70.24.7
+
+# Written by scripts/seed-bots.ts and simulate-contest.ts --load; the first holds session tokens
+scripts/bot-tokens.json
+scripts/last-run-submission-ids.json
+
+# Trial runs of the benchmarks: they check the scripts and prove nothing about the worker
+scripts/results/*-trial*

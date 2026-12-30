@@ -1,0 +1,12 @@
+{
+  "name": "CodeArena",
+  // Same Node major version as CI and the Docker images.
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22-bookworm",
+  "features": {
+    // Its own Docker daemon, which the judge worker and the benchmark need.
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "hostRequirements": { "cpus": 2, "memory": "8gb" },
+  "postCreateCommand": "npm ci",
+  "forwardPorts": [3000, 3001]
+}

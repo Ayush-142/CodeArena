@@ -1,0 +1,267 @@
+Local judge benchmark: 3 round(s), 5-minute window, 15 bots x 3 in flight, ~70/20/10 AC/WA/TLE
+INCOMPLETE: 6 of 9 runs
+
+{
+  "date": "2026-12-30T05:39:40.336Z",
+  "cpuModel": "AMD Ryzen 5 7530U with Radeon Graphics",
+  "hostLogicalCpus": 12,
+  "hostMemoryGb": 7.3,
+  "dockerCpus": 12,
+  "dockerMemoryGb": 3.5,
+  "os": "Windows 11 Home Single Language 10.0.26300",
+  "dockerVersion": "29.6.1 (Docker Desktop, kernel 6.18.33.2-microsoft-standard-WSL2)",
+  "node": "v24.16.0",
+  "baseRef": "main",
+  "baseCommit": "27f746148f9d34a93b84eae762f8e1ccbf884af9",
+  "branchCommit": "39c847b45f9855cf5e6593a28e04ac834510775d",
+  "judgeImageId": "sha256:39479ef97615704b50d5a1cd05795d6f4d3beaf9b0ebd1d734d813857ccfdcc1",
+  "otherRunningContainers": 2
+}
+
+Every run:
+| Round | Setup | Verdicts/min | p50 (s) | p95 (s) | Peak queue | Drain (s) | Worker peak (MB) | 429s | Wrong | False RE | Missing | No job waiting | Valid |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 8.9 | 270.7 | 299.6 | 45 | 303.7 | 67 | 0 | 0 | 0 | 0 | 0% | yes |
+| 1 | B | 8.9 | 238.4 | 346.3 | 45 | 351.9 | 96 | 0 | 0 | 0 | 0 | 0% | yes |
+| 1 | C | 8.6 | 276.7 | 330.2 | 45 | 305.1 | 68 | 0 | 0 | 0 | 0 | 0% | yes |
+| 2 | C | 14.9 | 153.4 | 209.1 | 45 | 199.6 | 76 | 0 | 0 | 0 | 0 | 0% | yes |
+| 2 | B | 9.4 | 239.7 | 308.6 | 45 | 324.4 | 81 | 0 | 0 | 0 | 0 | 0% | yes |
+| 2 | A | 2.2 | 271.0 | 566.2 | 45 | 765.5 | 78 | 0 | 5 | 0 | 29 | 0% | **INVALID**: 5 wrong verdict(s), 29 missing result(s), queue did not drain |
+
+Medians of the valid runs:
+| Setup | Verdicts/min | p50 (s) | p95 (s) | Peak queue | Drain (s) | Worker peak (MB) | False RE (total) | Valid runs |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A: main worker, concurrency 1 | 8.9 | 270.7 | 299.6 | 45 | 303.7 | 67 | 0 | 1 of 2 |
+| B: branch worker, concurrency 1 | 9.2 | 239.1 | 327.4 | 45 | 338.2 | 88 | 0 | 2 of 2 |
+| C: branch worker, concurrency 2 | 11.8 | 215.0 | 269.7 | 45 | 252.3 | 72 | 0 | 2 of 2 |
+
+The worker always had jobs waiting, so it was the limit in every run (not the bots).
+
+Load tool output per run, without its in-flight progress lines:
+
+##### round 1, setup A: main worker, concurrency 1 (689s in total)
+resolving contest "bench-r1-a" via http://127.0.0.1:13001...
+  contest 6b349966616fc4558d465f49: startAt=2026-12-30T05:41:09.162Z endAt=2026-12-30T11:41:09.162Z
+loaded 15 bot sessions for this run (0 others) from C:\Users\BIT\AppData\Local\Temp\codearena-bench-MTHOLI\bot-tokens.json
+registering 15 bots for contest 6b349966616fc4558d465f49 (must happen before startAt)...
+waiting 11s for the contest to start...
+contest problems: is-prime (6b34994c0799b305a89c7303), longest-increasing-subsequence (6b34994c0799b305a89c7305), two-sum (6b34994d0799b305a89c730f)
+15/15 bot sockets connected
+=== warm-up (3 submissions) ===
+  warm-up 1/3: is-prime · AC
+  warm-up 2/3: longest-increasing-subsequence · AC
+  warm-up 3/3: two-sum · AC
+=== official load test window: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0 min ===
+  official load test window: submission window complete — waiting for the queue to drain...
+=== official load test window: summary ===
+Test conditions: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0-minute window, ~70% AC / 20% WA / 10% TLE mix. 89 verdicts observed.
+Metric                                          | Measured
+  (throughput measured over 602s, not the nominal 300s — judge latency exceeded the stage's own duration, so completions kept landing after submitting stopped)
+Sustained judge throughput (verdicts/min)       | 8.9
+Peak queue depth (jobs)                         | 45
+Queue depth at window end, pre-drain (jobs)     | 45
+Max global in-flight (all bots)                 | 45
+Judge latency p95, enqueue→verdict (s)          | 299.6
+Judge latency p50, enqueue→verdict (s)          | 270.7
+POST /api/submissions p95 (ms)                  | 608
+Mean POST /api/submissions latency (ms)         | 269
+POST p95, first minute of window (ms)           | 659
+POST p95, last minute of window (ms)             | 123
+Queue drain time after load stopped (s)         | 303.7
+Rate-limit (429) hits during window              | 0
+Samples with no job waiting for the worker (%)   | 0
+Verdicts resolved via Socket.io / poll fallback   | 89 / 2
+
+##### round 1, setup B: branch worker, concurrency 1 (721s in total)
+resolving contest "bench-r1-b" via http://127.0.0.1:13001...
+  contest 6b349c1c616fc4558d46ac89: startAt=2026-12-30T05:52:43.470Z endAt=2026-12-30T11:52:43.470Z
+loaded 15 bot sessions for this run (0 others) from C:\Users\BIT\AppData\Local\Temp\codearena-bench-MTHOLI\bot-tokens.json
+registering 15 bots for contest 6b349c1c616fc4558d46ac89 (must happen before startAt)...
+waiting 14s for the contest to start...
+contest problems: is-prime (6b34994c0799b305a89c7303), longest-increasing-subsequence (6b34994c0799b305a89c7305), two-sum (6b34994d0799b305a89c730f)
+15/15 bot sockets connected
+=== warm-up (3 submissions) ===
+  warm-up 1/3: is-prime · AC
+  warm-up 2/3: longest-increasing-subsequence · AC
+  warm-up 3/3: two-sum · AC
+=== official load test window: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0 min ===
+  official load test window: submission window complete — waiting for the queue to drain...
+=== official load test window: summary ===
+Test conditions: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0-minute window, ~70% AC / 20% WA / 10% TLE mix. 97 verdicts observed.
+Metric                                          | Measured
+  (throughput measured over 651s, not the nominal 300s — judge latency exceeded the stage's own duration, so completions kept landing after submitting stopped)
+Sustained judge throughput (verdicts/min)       | 8.9
+Peak queue depth (jobs)                         | 45
+Queue depth at window end, pre-drain (jobs)     | 45
+Max global in-flight (all bots)                 | 45
+Judge latency p95, enqueue→verdict (s)          | 346.3
+Judge latency p50, enqueue→verdict (s)          | 238.4
+POST /api/submissions p95 (ms)                  | 487
+Mean POST /api/submissions latency (ms)         | 206
+POST p95, first minute of window (ms)           | 515
+POST p95, last minute of window (ms)             | 242
+Queue drain time after load stopped (s)         | 351.9
+Rate-limit (429) hits during window              | 0
+Samples with no job waiting for the worker (%)   | 0
+Verdicts resolved via Socket.io / poll fallback   | 97 / 3
+
+##### round 1, setup C: branch worker, concurrency 2 (675s in total)
+resolving contest "bench-r1-c" via http://127.0.0.1:13001...
+  contest 6b349eed616fc4558d46fb73: startAt=2026-12-30T06:04:44.611Z endAt=2026-12-30T12:04:44.611Z
+loaded 15 bot sessions for this run (0 others) from C:\Users\BIT\AppData\Local\Temp\codearena-bench-MTHOLI\bot-tokens.json
+registering 15 bots for contest 6b349eed616fc4558d46fb73 (must happen before startAt)...
+waiting 12s for the contest to start...
+contest problems: is-prime (6b34994c0799b305a89c7303), longest-increasing-subsequence (6b34994c0799b305a89c7305), two-sum (6b34994d0799b305a89c730f)
+15/15 bot sockets connected
+=== warm-up (3 submissions) ===
+  warm-up 1/3: is-prime · AC
+  warm-up 2/3: longest-increasing-subsequence · AC
+  warm-up 3/3: two-sum · AC
+=== official load test window: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0 min ===
+  official load test window: submission window complete — waiting for the queue to drain...
+=== official load test window: summary ===
+Test conditions: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0-minute window, ~70% AC / 20% WA / 10% TLE mix. 87 verdicts observed.
+Metric                                          | Measured
+  (throughput measured over 604s, not the nominal 300s — judge latency exceeded the stage's own duration, so completions kept landing after submitting stopped)
+Sustained judge throughput (verdicts/min)       | 8.6
+Peak queue depth (jobs)                         | 45
+Queue depth at window end, pre-drain (jobs)     | 45
+Max global in-flight (all bots)                 | 45
+Judge latency p95, enqueue→verdict (s)          | 330.2
+Judge latency p50, enqueue→verdict (s)          | 276.7
+POST /api/submissions p95 (ms)                  | 608
+Mean POST /api/submissions latency (ms)         | 360
+POST p95, first minute of window (ms)           | 646
+POST p95, last minute of window (ms)             | 280
+Queue drain time after load stopped (s)         | 305.1
+Rate-limit (429) hits during window              | 0
+Samples with no job waiting for the worker (%)   | 0
+Verdicts resolved via Socket.io / poll fallback   | 87 / 8
+
+##### round 2, setup C: branch worker, concurrency 2 (600s in total)
+resolving contest "bench-r2-c" via http://127.0.0.1:13001...
+  contest 6b34a1a6616fc4558d473e0d: startAt=2026-12-30T06:16:21.611Z endAt=2026-12-30T12:16:21.611Z
+loaded 15 bot sessions for this run (0 others) from C:\Users\BIT\AppData\Local\Temp\codearena-bench-MTHOLI\bot-tokens.json
+registering 15 bots for contest 6b34a1a6616fc4558d473e0d (must happen before startAt)...
+waiting 9s for the contest to start...
+contest problems: is-prime (6b34994c0799b305a89c7303), longest-increasing-subsequence (6b34994c0799b305a89c7305), two-sum (6b34994d0799b305a89c730f)
+15/15 bot sockets connected
+=== warm-up (3 submissions) ===
+  warm-up 1/3: is-prime · AC
+  warm-up 2/3: longest-increasing-subsequence · AC
+  warm-up 3/3: two-sum · AC
+=== official load test window: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0 min ===
+  official load test window: submission window complete — waiting for the queue to drain...
+=== official load test window: summary ===
+Test conditions: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0-minute window, ~70% AC / 20% WA / 10% TLE mix. 124 verdicts observed.
+Metric                                          | Measured
+  (throughput measured over 499s, not the nominal 300s — judge latency exceeded the stage's own duration, so completions kept landing after submitting stopped)
+Sustained judge throughput (verdicts/min)       | 14.9
+Peak queue depth (jobs)                         | 45
+Queue depth at window end, pre-drain (jobs)     | 45
+Max global in-flight (all bots)                 | 45
+Judge latency p95, enqueue→verdict (s)          | 209.1
+Judge latency p50, enqueue→verdict (s)          | 153.4
+POST /api/submissions p95 (ms)                  | 835
+Mean POST /api/submissions latency (ms)         | 262
+POST p95, first minute of window (ms)           | 882
+POST p95, last minute of window (ms)             | 213
+Queue drain time after load stopped (s)         | 199.6
+Rate-limit (429) hits during window              | 0
+Samples with no job waiting for the worker (%)   | 0
+Verdicts resolved via Socket.io / poll fallback   | 122 / 7
+
+##### round 2, setup B: branch worker, concurrency 1 (691s in total)
+resolving contest "bench-r2-b" via http://127.0.0.1:13001...
+  contest 6b34a3e8616fc4558d478084: startAt=2026-12-30T06:25:59.133Z endAt=2026-12-30T12:25:59.133Z
+loaded 15 bot sessions for this run (0 others) from C:\Users\BIT\AppData\Local\Temp\codearena-bench-MTHOLI\bot-tokens.json
+registering 15 bots for contest 6b34a3e8616fc4558d478084 (must happen before startAt)...
+waiting 13s for the contest to start...
+contest problems: is-prime (6b34994c0799b305a89c7303), longest-increasing-subsequence (6b34994c0799b305a89c7305), two-sum (6b34994d0799b305a89c730f)
+15/15 bot sockets connected
+=== warm-up (3 submissions) ===
+  warm-up 1/3: is-prime · AC
+  warm-up 2/3: longest-increasing-subsequence · AC
+  warm-up 3/3: two-sum · AC
+=== official load test window: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0 min ===
+  official load test window: submission window complete — waiting for the queue to drain...
+=== official load test window: summary ===
+Test conditions: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0-minute window, ~70% AC / 20% WA / 10% TLE mix. 98 verdicts observed.
+Metric                                          | Measured
+  (throughput measured over 623s, not the nominal 300s — judge latency exceeded the stage's own duration, so completions kept landing after submitting stopped)
+Sustained judge throughput (verdicts/min)       | 9.4
+Peak queue depth (jobs)                         | 45
+Queue depth at window end, pre-drain (jobs)     | 45
+Max global in-flight (all bots)                 | 45
+Judge latency p95, enqueue→verdict (s)          | 308.6
+Judge latency p50, enqueue→verdict (s)          | 239.7
+POST /api/submissions p95 (ms)                  | 380
+Mean POST /api/submissions latency (ms)         | 166
+POST p95, first minute of window (ms)           | 380
+POST p95, last minute of window (ms)             | 240
+Queue drain time after load stopped (s)         | 324.4
+Rate-limit (429) hits during window              | 0
+Samples with no job waiting for the worker (%)   | 0
+Verdicts resolved via Socket.io / poll fallback   | 97 / 4
+
+##### round 2, setup A: main worker, concurrency 1 (1152s in total)
+resolving contest "bench-r2-a" via http://127.0.0.1:13001...
+  contest 6b34a69f616fc4558d47cbee: startAt=2026-12-30T06:37:34.367Z endAt=2026-12-30T12:37:34.367Z
+loaded 15 bot sessions for this run (0 others) from C:\Users\BIT\AppData\Local\Temp\codearena-bench-MTHOLI\bot-tokens.json
+registering 15 bots for contest 6b34a69f616fc4558d47cbee (must happen before startAt)...
+waiting 9s for the contest to start...
+contest problems: is-prime (6b34994c0799b305a89c7303), longest-increasing-subsequence (6b34994c0799b305a89c7305), two-sum (6b34994d0799b305a89c730f)
+15/15 bot sockets connected
+=== warm-up (3 submissions) ===
+  warm-up 1/3: is-prime · AC
+  warm-up 2/3: longest-increasing-subsequence · AC
+  warm-up 3/3: two-sum · AC
+=== official load test window: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0 min ===
+  [warn] bot01 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot03 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot14 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot12 · longest-increasing-subsequence · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot13 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot15 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot10 · longest-increasing-subsequence · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot02 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot04 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot11 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot09 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot08 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot01 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot02 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot07 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot06 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot04 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot08 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot05 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot03 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot09 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot11 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot12 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot10 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot13 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot15 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot14 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot03 · two-sum · no verdict within the 10-minute safety net — something is likely actually broken
+  [warn] bot04 · is-prime · no verdict within the 10-minute safety net — something is likely actually broken
+  official load test window: submission window complete — waiting for the queue to drain...
+=== official load test window: summary ===
+Test conditions: 15 bots × 3 max in-flight each (applied concurrency 45), 5.0-minute window, ~70% AC / 20% WA / 10% TLE mix. 33 verdicts observed.
+Metric                                          | Measured
+  (throughput measured over 885s, not the nominal 300s — judge latency exceeded the stage's own duration, so completions kept landing after submitting stopped)
+Sustained judge throughput (verdicts/min)       | 2.2
+Peak queue depth (jobs)                         | 45
+Queue depth at window end, pre-drain (jobs)     | 45
+Max global in-flight (all bots)                 | 45
+Judge latency p95, enqueue→verdict (s)          | 566.2
+Judge latency p50, enqueue→verdict (s)          | 271.0
+POST /api/submissions p95 (ms)                  | 1245
+Mean POST /api/submissions latency (ms)         | 544
+POST p95, first minute of window (ms)           | 1247
+POST p95, last minute of window (ms)             | 581
+Queue drain time after load stopped (s)         | >765 (timed out)
+Rate-limit (429) hits during window              | 0
+Samples with no job waiting for the worker (%)   | 0
+Verdicts resolved via Socket.io / poll fallback   | 31 / 5

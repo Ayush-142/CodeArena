@@ -12,8 +12,10 @@
 // Env: BASE_URL (default http://localhost:3001), SIMULATOR_BOT_COUNT (default 8),
 // SIMULATOR_MAX_CONCURRENT (default 3), LOAD_MAX_INFLIGHT_PER_BOT (default 3),
 // LOAD_DURATION_MINUTES (default 5), LOAD_WARMUP_COUNT (default 3),
-// REDIS_TUNNEL_URL (default redis://127.0.0.1:6379), RAMP_STAGE_SECONDS (default 50),
-// RAMP_DRAIN_DEADLINE_MS (default 300000).
+// BOT_TOKENS_PATH (default scripts/bot-tokens.json), REDIS_TUNNEL_URL (default redis://127.0.0.1:6379), RAMP_STAGE_SECONDS (default 50),
+// RAMP_DRAIN_DEADLINE_MS (default 300000), LOAD_SEED (integer; makes each bot's sequence of
+// problems and solution kinds repeatable, so runs can be compared), LOAD_RESULT_PATH (also write
+// --load's result, with every submission's outcome, to this file as JSON).
 //
 // --load/--ramp are acceptance-test tools, not demo features: they deliberately saturate the
 // judge queue to measure throughput/latency/drain-time under sustained load. Never run either
@@ -22,8 +24,7 @@
 // --load/--ramp talk to BASE_URL purely over HTTP + Socket.io (no Mongo connection — designed to
 // run from an operator's own machine against a deployed VM, not just via `docker compose exec`
 // on the VM itself). Each resolves --contest=<slug> through the public contest API, discovers
-// that contest's problems (and their real Mongo ids, needed to find scripts/solutions/<problemId>/)
-// from GET /api/contests/:id once the contest is running, loads bot sessions from
+// that contest's problems (whose slugs select scripts/solutions/<slug>.<kind>.cpp) from GET /api/contests/:id once the contest is running, loads bot sessions from
 // scripts/bot-tokens.json (written by scripts/seed-bots.ts), and pulls queue depth by talking to
 // BullMQ directly over REDIS_TUNNEL_URL — GET /metrics is deliberately unreachable through the
 // public domain in production (see DEPLOY.md), so neither mode ever depends on it.
@@ -47,10 +48,11 @@ import { Contest } from '../models/Contest.js';
 import { Problem } from '../models/Problem.js';
 import { User } from '../models/User.js';
 import { Submission } from '../models/Submission.js';
+import { staleTokenReason, type BotToken } from './botTokens.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SOLUTIONS_DIR = join(__dirname, '../../../scripts/solutions');
-const BOT_TOKENS_PATH = join(__dirname, '../../../scripts/bot-tokens.json');
+const BOT_TOKENS_PATH = process.env.BOT_TOKENS_PATH || join(__dirname, '../../../scripts/bot-tokens.json');
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3001';
 const BOT_COUNT = Number(process.env.SIMULATOR_BOT_COUNT) || 8;
@@ -231,33 +233,23 @@ async function createBots(prefix: string, password: string, count: number): Prom
 type SolutionKind = 'ac' | 'wa' | 'tle';
 type SolutionSet = Partial<Record<SolutionKind, string>>;
 
-function loadSolutions(slugs: string[]): Record<string, SolutionSet> {
+// Known solutions, from scripts/solutions/<slug>.<kind>.cpp. Every problem must have at least
+// the kinds in `required`: a missing one would silently change what a run submits.
+function loadSolutions(slugs: string[], required: SolutionKind[]): Record<string, SolutionSet> {
   const out: Record<string, SolutionSet> = {};
+  const missing: string[] = [];
   for (const slug of slugs) {
     const set: SolutionSet = {};
     for (const kind of ['ac', 'wa', 'tle'] as const) {
-      const path = join(SOLUTIONS_DIR, `${slug}.${kind}.cpp`);
+      const file = `${slug}.${kind}.cpp`;
+      const path = join(SOLUTIONS_DIR, file);
       if (existsSync(path)) set[kind] = readFileSync(path, 'utf8');
+      else if (required.includes(kind)) missing.push(file);
     }
-    if (!set.ac) console.log(`  [warn] no AC solution for "${slug}" in scripts/solutions/ — bots will skip it`);
     out[slug] = set;
   }
-  return out;
-}
-
-// Same three kinds, but keyed/discovered by problemId — scripts/solutions/<problemId>/{ac,wa,tle}/
-// solution.cpp — used by --load, which learns problem ids from the live contest itself (see
-// fetchContestProblems) rather than from a hardcoded slug list.
-function loadSolutionsByProblemId(problems: { _id: string; slug: string }[]): Record<string, SolutionSet> {
-  const out: Record<string, SolutionSet> = {};
-  for (const problem of problems) {
-    const set: SolutionSet = {};
-    for (const kind of ['ac', 'wa', 'tle'] as const) {
-      const path = join(SOLUTIONS_DIR, problem._id, kind, 'solution.cpp');
-      if (existsSync(path)) set[kind] = readFileSync(path, 'utf8');
-    }
-    if (!set.ac) console.log(`  [warn] no AC solution for "${problem.slug}" (${problem._id}) in scripts/solutions/ — bots will skip it`);
-    out[problem.slug] = set;
+  if (missing.length > 0) {
+    throw new Error(`missing from ${SOLUTIONS_DIR}: ${missing.join(', ')} — add them, or use a contest whose problems have solutions`);
   }
   return out;
 }
@@ -359,9 +351,23 @@ async function cleanup(): Promise<void> {
   await mongoose.disconnect();
 }
 
-function pickWeightedKind(): SolutionKind {
+// One generator per bot, so that what a bot submits doesn't depend on how fast others progress.
+// mulberry32: tiny, and good enough for picking test data.
+function makeRandom(botIndex: number): () => number {
+  if (!process.env.LOAD_SEED) return Math.random;
+  let state = (Number(process.env.LOAD_SEED) * 1000 + botIndex) >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+
+function pickWeightedKind(random: () => number): SolutionKind {
   // ~70% AC / 20% WA / 10% TLE — a plausible real-contest submission mix, not uniform random.
-  const r = Math.random();
+  const r = random();
   if (r < 0.7) return 'ac';
   if (r < 0.9) return 'wa';
   return 'tle';
@@ -375,24 +381,44 @@ function percentile(sorted: number[], p: number): number | null {
 // --- Load-test bot sessions: read from scripts/bot-tokens.json (written by scripts/seed-bots.ts)
 // instead of registering a fresh throwaway set — --load reuses the same 15 accounts every run so
 // results aren't confounded by fresh-account effects, and so the accounts persist for repeat runs. ---
-interface BotToken {
-  handle: string;
-  email: string;
-  userId: string;
-  token: string;
-}
-
 interface LoadSession extends Session {
   userId: string;
   token: string; // raw JWT — needed as-is for the Socket.io handshake's Cookie header (socket.io-client has no cookie jar)
 }
 
-function loadBotSessions(): LoadSession[] {
+/** Which bots of bot-tokens.json a run uses: `count` of them, starting at index `offset`. */
+interface BotPool {
+  offset: number;
+  count: number;
+}
+
+// `pool` is what the run submits with, and every token in it must be usable. `others` are the
+// remaining usable bots, which are only registered for the contest: registration closes when it
+// starts, and a later --load/--ramp against the same contest may use a different pool.
+function loadBotSessions({ offset, count }: BotPool): { pool: LoadSession[]; others: LoadSession[] } {
+  const seedCommand = `BASE_URL=${BASE_URL} BOT_COUNT=${offset + count} npx tsx scripts/seed-bots.ts`;
   if (!existsSync(BOT_TOKENS_PATH)) {
-    throw new Error(`${BOT_TOKENS_PATH} not found — run "npx tsx scripts/seed-bots.ts" first`);
+    throw new Error(`${BOT_TOKENS_PATH} not found — run "${seedCommand}" first`);
   }
   const tokens: BotToken[] = JSON.parse(readFileSync(BOT_TOKENS_PATH, 'utf8'));
-  return tokens.map((t) => ({ handle: t.handle, userId: t.userId, token: t.token, cookie: `token=${t.token}` }));
+  const poolTokens = tokens.slice(offset, offset + count);
+  if (poolTokens.length < count) {
+    throw new Error(
+      `this run needs ${count} bots starting at index ${offset}, but ${BOT_TOKENS_PATH} only has ` +
+        `${tokens.length} — run "${seedCommand}"`,
+    );
+  }
+  for (const t of poolTokens) {
+    const reason = staleTokenReason(t, BASE_URL);
+    if (reason) {
+      throw new Error(`saved token for ${t.handle} can't be used with ${BASE_URL}: ${reason} — run "${seedCommand}"`);
+    }
+  }
+  const toSession = (t: BotToken) => ({ handle: t.handle, userId: t.userId, token: t.token, cookie: `token=${t.token}` });
+  return {
+    pool: poolTokens.map(toSession),
+    others: tokens.filter((t) => !poolTokens.includes(t) && !staleTokenReason(t, BASE_URL)).map(toSession),
+  };
 }
 
 interface ContestSummary {
@@ -430,7 +456,7 @@ interface ContestProblem {
 
 // Only readable once the contest is in its 'running' phase (contestsRouter's GET /:id gates
 // problem details on phase + registration — see api/src/routes/contests.ts) — contest problems
-// stay isPublished:false until finalization, so this is the only way to learn their real ids.
+// stay isPublished:false until finalization, so this is the only way to learn which problems it has.
 async function fetchContestProblems(session: LoadSession, contestId: string): Promise<ContestProblem[]> {
   const res = await apiRequest('GET', `/api/contests/${contestId}`, { cookie: session.cookie });
   if (res.status !== 200) {
@@ -539,9 +565,9 @@ function openQueueDepthProbe(): Queue {
   return new Queue('submissions', { connection: { url: REDIS_TUNNEL_URL }, prefix: 'queue' });
 }
 
-async function currentQueueDepth(probe: Queue): Promise<number> {
+async function currentQueueDepth(probe: Queue): Promise<{ total: number; waiting: number }> {
   const counts = await probe.getJobCounts('waiting', 'active');
-  return (counts.waiting ?? 0) + (counts.active ?? 0);
+  return { total: (counts.waiting ?? 0) + (counts.active ?? 0), waiting: counts.waiting ?? 0 };
 }
 
 // rl:sub allows 1 submission / 10s / user (api/src/config/rateLimits.ts) — a hard server-enforced
@@ -566,7 +592,7 @@ interface LoadRunContext {
 // Shared setup for both --load and --ramp: resolve the contest, load bot sessions from
 // bot-tokens.json, register them (must happen before startAt), discover the contest's real
 // problems once running, load their solutions, and bring up one Socket.io connection per bot.
-async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> {
+async function prepareLoadRun(requiredMinutes: number, botPool: BotPool): Promise<LoadRunContext> {
   console.log(`resolving contest "${CONTEST_SLUG}" via ${BASE_URL}...`);
   const contestSummary = await resolveContestBySlug(CONTEST_SLUG);
   const contestId = contestSummary._id;
@@ -574,12 +600,13 @@ async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> 
   const endAt = new Date(contestSummary.endAt);
   console.log(`  contest ${contestId}: startAt=${startAt.toISOString()} endAt=${endAt.toISOString()}`);
 
-  const sessions = loadBotSessions();
-  console.log(`loaded ${sessions.length} bot sessions from ${BOT_TOKENS_PATH}`);
+  const { pool: sessions, others } = loadBotSessions(botPool);
+  const allBots = [...sessions, ...others];
+  console.log(`loaded ${sessions.length} bot sessions for this run (${others.length} others) from ${BOT_TOKENS_PATH}`);
 
   if (Date.now() < startAt.getTime()) {
-    console.log(`registering ${sessions.length} bots for contest ${contestId} (must happen before startAt)...`);
-    await registerBotsForContest(sessions, contestId);
+    console.log(`registering ${allBots.length} bots for contest ${contestId} (must happen before startAt)...`);
+    await registerBotsForContest(allBots, contestId);
     const waitMs = startAt.getTime() - Date.now() + 2000; // +2s margin past the exact boundary
     if (waitMs > 0) {
       console.log(`waiting ${Math.ceil(waitMs / 1000)}s for the contest to start...`);
@@ -593,7 +620,7 @@ async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> 
     // already-registered bot is a harmless no-op from this script's point of view; a bot that
     // truly never made it in just won't be able to submit and gets skipped below.
     console.log(`contest ${contestId} is already running — attempting registration anyway (idempotent if already done)...`);
-    await registerBotsForContest(sessions, contestId);
+    await registerBotsForContest(allBots, contestId);
   }
 
   const remainingMinutes = (endAt.getTime() - Date.now()) / 60_000;
@@ -606,7 +633,8 @@ async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> 
 
   const problems = await fetchContestProblems(sessions[0], contestId);
   console.log(`contest problems: ${problems.map((p) => `${p.slug} (${p._id})`).join(', ')}`);
-  const solutions = loadSolutionsByProblemId(problems);
+  // All three kinds, or the ~70/20/10 submission mix would be skewed.
+  const solutions = loadSolutions(problems.map((p) => p.slug), ['ac', 'wa', 'tle']);
 
   const sockets = sessions.map(connectBotSocket);
   await Promise.all(
@@ -636,11 +664,7 @@ async function runWarmup(
   let lastSubmitAt = 0;
   for (let i = 0; i < LOAD_WARMUP_COUNT; i++) {
     const problem = problems[i % problems.length];
-    const code = solutions[problem.slug]?.ac;
-    if (!code) {
-      console.log(`  [warn] no AC solution for warm-up problem "${problem.slug}" — skipping`);
-      continue;
-    }
+    const code = solutions[problem.slug].ac!; // loadSolutions guarantees it
     // Same rl:sub floor as the load generator itself — this bot is about to be reused as the
     // load window's first bot, so under-pacing here just relocates the 429 to the window's own
     // opening submissions instead of eliminating it.
@@ -673,7 +697,15 @@ interface SubmitSample {
   latencyMs: number;
 }
 
-interface LoadWindowResult {
+/** One submission of a load window. verdict is null if it was refused or never judged. */
+export interface SubmissionOutcome {
+  slug: string;
+  kind: SolutionKind;
+  verdict: string | null;
+  latencyMs: number | null;
+}
+
+export interface LoadWindowResult {
   label: string;
   botCount: number;
   maxInFlightPerBot: number;
@@ -696,6 +728,12 @@ interface LoadWindowResult {
   verdictsViaPoll: number; // resolved only by the REST poll fallback — a dropped/missed socket event
   drainTimeSeconds: number | null;
   drainedWithinDeadline: boolean;
+  /**
+   * Share of once-a-second samples, after ramp-up, with no job waiting. Near 0 means the worker
+   * was always busy; well above 0 means the bots' submission rate was the limit, not the worker.
+   */
+  starvedShare: number | null;
+  outcomes: SubmissionOutcome[];
 }
 
 // The core load generator, reused by both the fixed 15-bot/3-in-flight official run (--load) and
@@ -728,8 +766,14 @@ async function runLoadWindow(opts: {
   const submitSamples: SubmitSample[] = [];
   const judgeLatenciesMs: number[] = [];
   const firedSubmissionIds: string[] = []; // every real Mongo id this window created — dumped to disk for forensic cross-checks against BullMQ/Mongo
+  const outcomes: SubmissionOutcome[] = [];
   let completedCount = 0;
 
+  const windowStart = Date.now();
+  const stopAt = windowStart + durationMs;
+
+  let steadySamples = 0;
+  let starvedSamples = 0;
   let peakQueueDepth = 0;
   let lastQueueDepth = 0;
   let queueDepthEverRead = false; // distinguishes "genuinely 0" from "never got a successful read" (e.g. tunnel down the whole window)
@@ -738,7 +782,14 @@ async function runLoadWindow(opts: {
     let consecutiveFailures = 0;
     while (keepPollingQueue) {
       try {
-        lastQueueDepth = await currentQueueDepth(queueProbe);
+        const depth = await currentQueueDepth(queueProbe);
+        lastQueueDepth = depth.total;
+        // Skip the ramp-up, before every bot has had time to fill its in-flight slots.
+        const now = Date.now();
+        if (now > windowStart + maxInFlightPerBot * SUBMIT_RATE_FLOOR_MS && now < stopAt) {
+          steadySamples += 1;
+          if (depth.waiting === 0) starvedSamples += 1;
+        }
         queueDepthEverRead = true;
         if (lastQueueDepth > peakQueueDepth) peakQueueDepth = lastQueueDepth;
         consecutiveFailures = 0;
@@ -758,9 +809,6 @@ async function runLoadWindow(opts: {
       await sleep(1000); // poll BullMQ waiting+active every 1s
     }
   })();
-
-  const windowStart = Date.now();
-  const stopAt = windowStart + durationMs;
 
   const pendingByBot = new Map<string, Set<string>>(sessions.map((s) => [s.handle, new Set<string>()]));
   const globalInFlight = () => sessions.reduce((sum, s) => sum + pendingByBot.get(s.handle)!.size, 0);
@@ -782,11 +830,12 @@ async function runLoadWindow(opts: {
   // rather than "await-verdict-before-next". The pending-set add/delete brackets the ENTIRE
   // submit+wait-for-verdict cycle so pendingByBot always reflects true in-flight count, not just
   // "POST sent".
-  async function fireOne(session: LoadSession): Promise<void> {
-    const problem = problems[Math.floor(Math.random() * problems.length)];
-    const kind = pickWeightedKind();
-    const code = solutions[problem.slug]?.[kind];
-    if (!code) return;
+  async function fireOne(session: LoadSession, random: () => number): Promise<void> {
+    const problem = problems[Math.floor(random() * problems.length)];
+    const kind = pickWeightedKind(random);
+    const outcome: SubmissionOutcome = { slug: problem.slug, kind, verdict: null, latencyMs: null };
+    outcomes.push(outcome);
+    const code = solutions[problem.slug][kind]!; // loadSolutions guarantees it
 
     const pending = pendingByBot.get(session.handle)!;
     const marker = `${Date.now()}-${Math.random()}`;
@@ -818,6 +867,8 @@ async function runLoadWindow(opts: {
         if (result) {
           judgeLatenciesMs.push(result.latencyMs);
           completedCount += 1;
+          outcome.verdict = result.verdict;
+          outcome.latencyMs = result.latencyMs;
         } else {
           console.log(
             `  [warn] ${session.handle} · ${problem.slug} · no verdict within the ${(VERDICT_SAFETY_NET_MS / 60_000).toFixed(0)}-minute safety net — something is likely actually broken`,
@@ -836,11 +887,12 @@ async function runLoadWindow(opts: {
   // fireOne() itself, so up to maxInFlightPerBot submissions run concurrently per bot.
   async function botScheduler(session: LoadSession): Promise<void> {
     const pending = pendingByBot.get(session.handle)!;
+    const random = makeRandom(sessions.indexOf(session));
     let lastSubmitAt = 0;
     while (Date.now() < stopAt) {
       if (pending.size < maxInFlightPerBot && Date.now() - lastSubmitAt >= SUBMIT_RATE_FLOOR_MS) {
         lastSubmitAt = Date.now();
-        inFlightPromises.push(fireOne(session));
+        inFlightPromises.push(fireOne(session, random));
         continue; // immediately re-check whether another slot can be filled
       }
       await sleep(200);
@@ -939,6 +991,8 @@ async function runLoadWindow(opts: {
     verdictsViaPoll: verdictsViaPoll - verdictsViaPollBefore,
     drainTimeSeconds,
     drainedWithinDeadline,
+    starvedShare: steadySamples > 0 ? starvedSamples / steadySamples : null,
+    outcomes,
   };
 }
 
@@ -976,6 +1030,7 @@ function printWindowSummary(r: LoadWindowResult): void {
     }`,
   );
   console.log(`Rate-limit (429) hits during window              | ${r.rateLimitHits}`);
+  console.log(`Samples with no job waiting for the worker (%)   | ${r.starvedShare == null ? 'n/a' : (r.starvedShare * 100).toFixed(0)}`);
   console.log(`Verdicts resolved via Socket.io / poll fallback   | ${r.verdictsViaSocket} / ${r.verdictsViaPoll}`);
 }
 
@@ -987,12 +1042,12 @@ function printWindowSummary(r: LoadWindowResult): void {
 // (15) are official --load's dedicated pool, and bot31-45 (15) are --ramp's — reused across ALL
 // 5 stages (rl:auth's own 10-attempts/15min/IP cap makes registering enough bots for fully
 // disjoint ramp stages impractically slow — see the ramp comment below for why reuse is safe here).
-const OFFICIAL_BOT_OFFSET = Number(process.env.OFFICIAL_BOT_OFFSET) || 15;
+const OFFICIAL_BOT_OFFSET = Number(process.env.OFFICIAL_BOT_OFFSET || 15); // 0 is a valid offset
 const OFFICIAL_BOT_COUNT = 15;
 // Independently overridable (not just derived from OFFICIAL_BOT_OFFSET/COUNT) so a ramp pool
 // that's accumulated rl:sub usage from a prior run today can be swapped for a fresh, never-used
 // range (e.g. RAMP_BOT_OFFSET=45 to use bot46-60) without touching --load's own pool.
-const RAMP_BOT_OFFSET = Number(process.env.RAMP_BOT_OFFSET) || OFFICIAL_BOT_OFFSET + OFFICIAL_BOT_COUNT; // 30
+const RAMP_BOT_OFFSET = Number(process.env.RAMP_BOT_OFFSET || OFFICIAL_BOT_OFFSET + OFFICIAL_BOT_COUNT); // 30
 const RAMP_BOT_COUNT = 15;
 
 // Acceptance/load test — NOT a demo feature (see file header). Measures exactly the metrics
@@ -1004,21 +1059,14 @@ const RAMP_BOT_COUNT = 15;
 // concurrency is bots × in-flight-per-bot, not a single global cap.
 async function runOfficialLoadTest(): Promise<void> {
   const requiredMinutes = LOAD_DURATION_MINUTES + 5; // window + warm-up + drain buffer
-  const ctx = await prepareLoadRun(requiredMinutes);
-  const officialSessions = ctx.sessions.slice(OFFICIAL_BOT_OFFSET, OFFICIAL_BOT_OFFSET + OFFICIAL_BOT_COUNT);
-  if (officialSessions.length < OFFICIAL_BOT_COUNT) {
-    throw new Error(
-      `--load needs ${OFFICIAL_BOT_COUNT} bots at offset ${OFFICIAL_BOT_OFFSET} (bot${OFFICIAL_BOT_OFFSET + 1}..) — ` +
-        `only ${officialSessions.length} available in ${BOT_TOKENS_PATH}. Register more via scripts/seed-bots.ts.`,
-    );
-  }
+  const ctx = await prepareLoadRun(requiredMinutes, { offset: OFFICIAL_BOT_OFFSET, count: OFFICIAL_BOT_COUNT });
   const queueProbe = openQueueDepthProbe();
 
-  await runWarmup(officialSessions[0], ctx.problems, ctx.solutions, ctx.contestId);
+  await runWarmup(ctx.sessions[0], ctx.problems, ctx.solutions, ctx.contestId);
 
   const result = await runLoadWindow({
     label: 'official load test window',
-    sessions: officialSessions,
+    sessions: ctx.sessions,
     problems: ctx.problems,
     solutions: ctx.solutions,
     contestId: ctx.contestId,
@@ -1032,6 +1080,7 @@ async function runOfficialLoadTest(): Promise<void> {
   for (const s of ctx.sockets) s.disconnect();
 
   printWindowSummary(result);
+  if (process.env.LOAD_RESULT_PATH) writeFileSync(process.env.LOAD_RESULT_PATH, JSON.stringify(result));
 
   // Deliberately no bot cleanup here — these are scripts/seed-bots.ts's persistent accounts,
   // not a throwaway set this script created, so they're left in place for reuse by a future run.
@@ -1061,24 +1110,14 @@ const RAMP_DRAIN_DEADLINE_MS = Number(process.env.RAMP_DRAIN_DEADLINE_MS) || 300
 
 async function runRampTest(): Promise<void> {
   const requiredMinutes = RAMP_STAGES.length * (RAMP_STAGE_SECONDS / 60 + RAMP_DRAIN_DEADLINE_MS / 60_000) + 2;
-  const ctx = await prepareLoadRun(requiredMinutes);
-
-  const rampSessions = ctx.sessions.slice(RAMP_BOT_OFFSET, RAMP_BOT_OFFSET + RAMP_BOT_COUNT);
-  if (rampSessions.length < RAMP_BOT_COUNT) {
-    throw new Error(
-      `--ramp needs ${RAMP_BOT_COUNT} bots at offset ${RAMP_BOT_OFFSET} (bot${RAMP_BOT_OFFSET + 1}..) — ` +
-        `only ${rampSessions.length} available in ${BOT_TOKENS_PATH}. Register more via scripts/seed-bots.ts ` +
-        `(BOT_COUNT=${RAMP_BOT_OFFSET + RAMP_BOT_COUNT}).`,
-    );
-  }
-
+  const ctx = await prepareLoadRun(requiredMinutes, { offset: RAMP_BOT_OFFSET, count: RAMP_BOT_COUNT });
   const queueProbe = openQueueDepthProbe();
 
   const results: LoadWindowResult[] = [];
   for (const stage of RAMP_STAGES) {
     const result = await runLoadWindow({
-      label: `ramp stage ${results.length + 1} (${rampSessions.length} bots × ${stage.perBotCap} in-flight)`,
-      sessions: rampSessions,
+      label: `ramp stage ${results.length + 1} (${ctx.sessions.length} bots × ${stage.perBotCap} in-flight)`,
+      sessions: ctx.sessions,
       problems: ctx.problems,
       solutions: ctx.solutions,
       contestId: ctx.contestId,
@@ -1162,7 +1201,7 @@ async function main(): Promise<void> {
   await mongoose.disconnect();
 
   console.log(`target contest: "${CONTEST_SLUG}" (${problems.length} problems: ${problems.map((p) => p.slug).join(', ')})`);
-  const solutions = loadSolutions(problems.map((p) => p.slug));
+  const solutions = loadSolutions(problems.map((p) => p.slug), ['ac']);
 
   console.log(`creating/logging in ${BOT_COUNT} bot accounts...`);
   const sessions = await createBots(BOT_HANDLE_PREFIX, BOT_PASSWORD, BOT_COUNT);

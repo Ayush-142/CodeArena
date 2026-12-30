@@ -5,8 +5,8 @@ verdict pipeline, ICPC-style contests, and a graduated AI hint system that reads
 failing code. Built as a portfolio project; see [ARCHITECTURE.md](ARCHITECTURE.md) for the full
 design rationale behind every decision below.
 
-**Live demo:** https://changeme.duckdns.org _(update once deployed — see [DEPLOY.md](DEPLOY.md))_
-**Design system:** https://changeme.duckdns.org/styleguide
+There is no live demo at the moment: the Azure VM it ran on is gone. See
+[Run it locally](#run-it-locally).
 
 ---
 
@@ -56,7 +56,7 @@ already wired up.)_
                 │          │                 └──────┬───────┘
                 ▼          ▼                        │ reads
          ┌─────────────────────┐          ┌────────────────┐
-         │      MongoDB         │          │   MinIO (S3)   │
+         │      MongoDB         │          │   Silo (S3)    │
          │  users, problems,    │          │ test case files│
          │  submissions,        │          └────────────────┘
          │  contests, hints     │
@@ -74,7 +74,7 @@ already wired up.)_
 | Frontend | Next.js (App Router) + TypeScript + Tailwind CSS |
 | API | Node.js + Express + TypeScript (strict) |
 | Judge worker | Node.js + TypeScript, BullMQ consumer, dockerode |
-| Sandbox | Docker containers, one per compile/run step |
+| Sandbox | Docker containers: one to compile, one reused across a submission's tests |
 | Database | MongoDB + Mongoose |
 | Coordination | Redis (queue, pub/sub, leaderboards, rate limits, cache, metrics) |
 | Real-time | Socket.io + Redis adapter |
@@ -91,9 +91,13 @@ for the full reasoning and the alternative that was rejected.
 
 - **Queue decoupling** (§2, §5) — the API never runs user code; it only enqueues a job and
   returns `202` immediately. Judging throughput and API responsiveness scale independently.
-- **Sandbox flags are non-negotiable** (§6) — `--network=none`, memory/CPU/pids caps, read-only
-  root + tmpfs scratch, non-root, worker-enforced wall-clock timeout. Never weakened for
-  convenience, including in CI.
+- **Sandbox flags are non-negotiable** (§6) — `--network=none`, memory/CPU/pids caps, an output cap,
+  the program run as an unprivileged user, worker-enforced wall-clock timeout. Never weakened for
+  convenience, including in CI. (A read-only root filesystem is planned, not yet in place.)
+- **One run container per submission, reused only while clean** — tests share a container to
+  avoid paying container start-up for each one. After a timeout, OOM, non-zero exit, or any
+  leftover process or file, it is discarded and the next test gets a fresh one, so no test can
+  see or affect another.
 - **Redis's six jobs, kept distinct** (§7) — queue, pub/sub, leaderboards, rate limits, cache,
   and metrics. Each is a separate interview answer, not one blob of "Redis does
   stuff."
@@ -113,15 +117,51 @@ for the full reasoning and the alternative that was rejected.
 
 The architecture is deliberately built so scaling out is a deployment change, not a code change
 — see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
-full 10x/100x/beyond story. Deployed today as a single Azure B2s VM (2 vCPU / 4GB RAM) running
-every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
+full 10x/100x/beyond story. It was previously deployed on a single Azure B2s VM (2 vCPU / 4GB RAM)
+running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
 
-### Measured performance
+### Before/after: judge worker
 
-Three independent load tests against the deployed B2s VM (2 vCPU / 4 GB): the judge pipeline
-under sustained submission load, the C++ compile step in isolation, and the read path (pages +
-API) pushed to its breaking point. Raw output for every number below is saved under
-`scripts/results/` — nothing here is derived or estimated.
+Reusing one run container per submission cut the time to judge the same 30 submissions by 46%, and
+by 58% with two judged at once (median of 5 rounds; the order held in every round).
+
+| Worker | 30 submissions, median (range) | Verdicts/min | Time per correct submission, median |
+|---|---|---|---|
+| A: before (`27f7461`), one at a time | 99.9 s (99.2 - 105.4) | 18.0 | 3.8 s |
+| B: current, `JUDGE_CONCURRENCY=1` | 54.1 s (53.5 - 54.7) | 33.3 | 1.7 s |
+| C: current, `JUDGE_CONCURRENCY=2` | 42.2 s (41.9 - 43.5) | 42.6 | 2.8 s |
+
+- **C trades latency for throughput.** It finishes the batch 22% sooner than B, but each submission
+  takes longer to judge (2.8 s against 1.7 s) because two share the machine's 2 cores. Time per
+  submission excludes waiting in the queue.
+- **Synthetic 50-test problem:** 3 correct submissions took a median of 86.5 s on A and 19.3 s on B,
+  78% less. The problem was generated to show the cost per test and doesn't represent typical
+  submissions. C was not run on it.
+- **One false verdict, from the old worker:** A gave a correct synthetic submission RE on test 39, so
+  that round is left out of the synthetic comparison (4 of 5 rounds remain). B and C gave no wrong
+  verdicts, and no run failed.
+
+Machine: GitHub Codespace, 2 cores of an AMD EPYC 7763, 8 GB RAM, no swap; Docker 29.10.2, Node 22.
+
+Method: `npm run benchmark:small` on 2026-12-30. Each run judges the same 21 AC, 6 WA and 3 TLE
+submissions in the same order, all queued before the worker starts, and is timed from the first job
+start to the last verdict. After one warm-up each, the setups ran 5 rounds in rotated order. All three
+used the same judge image and problems.
+
+Raw results: [summary](scripts/results/small-benchmark-2026-12-30.md) with every run and step timings,
+and [JSON](scripts/results/small-benchmark-2026-12-30.json).
+
+An earlier `benchmark:local` attempt on a laptop short of memory was [incomplete](scripts/results/local-benchmark-2026-12-30-incomplete.txt) and supports no conclusion.
+
+### Historical results from the former Azure VM
+
+Three independent load tests from July 2026 against the B2s VM (2 vCPU / 4 GB), which no longer
+exists: the judge pipeline under sustained submission load, the C++ compile step in isolation, and
+the read path (pages + API) pushed to its breaking point. Raw output for every number below is
+saved under `scripts/results/`.
+
+> **Don't compare these with the before/after results above.** The hardware is different, and the judge
+> figures (sections 1 and 2) are from before the worker reused one run container per submission.
 
 #### 1. Judge pipeline (submit → verdict)
 
@@ -141,7 +181,7 @@ solution mix ~70% AC / 20% WA / 10% TLE (`simulate-contest.ts --load` — see DE
 
 - **API stays fast, judging queues up.** `POST /api/submissions` is O(1) work (write the Mongo
   doc, enqueue the job) that never blocks on queue depth — exactly as designed (ARCHITECTURE.md
-  §2's queue-decoupling principle). The 140s+ judge latency comes entirely from a single BullMQ
+  §2's queue-decoupling principle). The 140s+ judge latency came entirely from a single BullMQ
   worker processing one job at a time (`worker/src/index.ts`) behind a 45-deep queue.
 - **Throughput ceiling is judge-worker CPU** (19.1 verdicts/min here), which scales horizontally
   on queue depth (§12) — a separate ramp test found ~19 verdicts/min sustained capacity
@@ -163,7 +203,7 @@ warm-up discard.
 | **Average** | **~70%** |
 
 Compile is only **~8% of total judge latency** even with the fix (~3.2s typical judge wall time
-is dominated by BullMQ pickup and sequential per-test container spin-up) — a compile-time win
+was dominated by BullMQ pickup and the per-test container spin-up used at the time) — a compile-time win
 specifically, not a proportional judge-latency win.
 
 Raw output: `scripts/results/pch-compile-benchmark-2026-07-15.txt`
@@ -196,28 +236,70 @@ Raw output: `scripts/results/k6-ceiling-2026-07-15.txt` (the OOM diagnosis) and
 
 ## Run it locally
 
+You need Node 22, Docker, and ports 3000, 3001, 6379, 9000, 9001 and 27017 free.
+
 ```bash
-docker compose up -d          # Mongo, Redis, MinIO
 npm install
+cp api/.env.example api/.env
+cp worker/.env.example worker/.env
+cp frontend/.env.example frontend/.env.local
+docker compose up -d          # Mongo, Redis, Silo (S3 storage)
+docker build -f worker/judge/Dockerfile -t codearena-judge:12-bookworm .   # the judge sandbox image
 npm run seed                  # 7 problems, demo users, 2 demo contests
 ```
 
 Then, in three separate terminals:
 
 ```bash
-npm run dev:api        # :3001
+npm run dev:api         # :3001
 npm run dev:worker      # BullMQ consumer, no HTTP port
 npm run dev:frontend    # :3000
 ```
 
-Visit `http://localhost:3000`. `/styleguide` is the living design-system reference. See
-`api/.env.example` / `worker/.env.example` / `frontend/.env.example` for the environment
-variables each service reads (copy each to `.env` before starting).
+Open `http://localhost:3000` and log in as `alice` / `DemoPass123`. `/styleguide` is the living
+design-system reference. AI hints need a real `GEMINI_API_KEY` in `api/.env`; everything else works
+without one. `docker compose down` stops the databases.
+
+After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes a
+couple of minutes and needs only the judge image, no Mongo/Redis/storage):
+
+```bash
+npm run verify:sandbox --workspace worker
+```
+
+### Benchmark the judge worker
+
+```bash
+npm run benchmark:local                              # the full comparison
+npm run benchmark:local -- --minutes=1 --rounds=1    # a quick trial
+npm run benchmark:local -- --cleanup                 # only needed if a run was force-killed
+npm run timings:local                                # time per judging step, old and new worker
+npm run benchmark:small                              # resumable comparison for a 2-core / 8 GB machine
+npm run benchmark:small -- --trial                   # one short round, estimates the full duration
+```
+
+All compare the worker from before the reusable sandbox (a fixed commit) with the one in your
+checkout; `benchmark:local` also takes `--base=<commit>`. They need only Docker and `npm install`:
+they start their own stack, on ports 13001 to 13004, and remove it afterwards without touching other
+containers or volumes. `benchmark:local` refuses a non-local `BASE_URL`. Results go to
+`scripts/results/`. Allow about 2 hours for the full comparison, and close other programs first: low
+memory makes the results noise.
+
+`benchmark:small` needs no API or bots: it queues the same 30 submissions for the old worker and for
+this one at concurrency 1 and 2, in 5 rounds, then compares old and new on a synthetic 50-test
+problem. It saves after every run; after a Ctrl+C, the same command continues where it stopped. It
+needs 2 GB of available memory before each run and a clean checkout of what it measures. The full
+benchmark takes about 35 minutes on a 2-core Codespace.
+
+### GitHub Codespaces
+
+`.devcontainer/` provides Node 22 and a Docker daemon on a 2-core / 8 GB machine. The dev container
+and `benchmark:small` both work on Codespaces; the before/after results above were measured there.
 
 ## Docs
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — the authoritative design reference, read this first
-- [DEPLOY.md](DEPLOY.md) — the exact runbook used to deploy this to the live demo VM
-- [DEMO.md](DEMO.md) — a scripted walkthrough of the live demo, including deliberate failure
+- [DEPLOY.md](DEPLOY.md) — the runbook used for the former Azure VM deployment
+- [DEMO.md](DEMO.md) — a scripted walkthrough of a live demo, including deliberate failure
   scenarios
 - `/styleguide` — the design-system reference (ships to production)

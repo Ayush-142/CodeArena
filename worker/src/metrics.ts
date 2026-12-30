@@ -38,12 +38,14 @@ const HEARTBEAT_TTL_SECONDS = 30;
 // The worker has no HTTP listener (a pure BullMQ consumer, no exposed port) — a Redis
 // heartbeat key is how the API's /ready and /metrics routes learn whether the worker process
 // is alive, without adding a second process/port just for a health check.
-export function startWorkerHeartbeat(): void {
+/** Returns a function that stops the heartbeat. */
+export function startWorkerHeartbeat(): () => void {
   const beat = () => {
     redisClient.set('worker:heartbeat', String(Date.now()), { EX: HEARTBEAT_TTL_SECONDS }).catch((err) => {
       logger.error({ err }, '[worker] heartbeat write failed');
     });
   };
   beat();
-  setInterval(beat, HEARTBEAT_INTERVAL_MS);
+  const timer = setInterval(beat, HEARTBEAT_INTERVAL_MS);
+  return () => clearInterval(timer);
 }
