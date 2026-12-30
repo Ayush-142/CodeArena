@@ -132,9 +132,9 @@ services:
       dockerfile: worker/Dockerfile
     restart: unless-stopped
     mem_limit: 512m
-    # On SIGTERM the worker finishes its active jobs before exiting (worker/src/index.ts). Worst
-    # case today is ~35s: a 20s compile timeout plus 6 tests near a 2s limit. 2m leaves room for
-    # a slow box and larger test suites; an idle worker still stops immediately.
+    # On SIGTERM the worker finishes its active jobs before exiting (worker/src/index.ts). Close
+    # to the worst case today is a 60s compile plus 6 tests that each run for their 8s wall-clock
+    # limit, about 110s. An idle worker still stops immediately.
     stop_grace_period: 2m
     networks: [codearena]
     env_file:

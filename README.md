@@ -92,8 +92,11 @@ for the full reasoning and the alternative that was rejected.
 - **Queue decoupling** (§2, §5) — the API never runs user code; it only enqueues a job and
   returns `202` immediately. Judging throughput and API responsiveness scale independently.
 - **Sandbox flags are non-negotiable** (§6) — `--network=none`, memory/CPU/pids caps, an output cap,
-  the program run as an unprivileged user, worker-enforced wall-clock timeout. Never weakened for
-  convenience, including in CI. (A read-only root filesystem is planned, not yet in place.)
+  the program run as an unprivileged user, a CPU-time limit with a wall-clock backstop. Never
+  weakened for convenience, including in CI. (A read-only root filesystem is planned, not yet in place.)
+- **Time limits count CPU time** — a busy machine makes a program wait, and waiting is not the
+  program's fault. The judge reads the CPU time of all its processes and threads from the container's
+  cgroup, which the program can't change. See [Time limits](#time-limits).
 - **One run container per submission, reused only while clean** — tests share a container to
   avoid paying container start-up for each one. After a timeout, OOM, non-zero exit, or any
   leftover process or file, it is discarded and the next test gets a fresh one, so no test can
@@ -260,12 +263,35 @@ Open `http://localhost:3000` and log in as `alice` / `DemoPass123`. `/styleguide
 design-system reference. AI hints need a real `GEMINI_API_KEY` in `api/.env`; everything else works
 without one. `docker compose down` stops the databases.
 
-After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes a
-couple of minutes and needs only the judge image, no Mongo/Redis/storage):
+After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes about
+five minutes and needs only the judge image, no Mongo/Redis/storage):
 
 ```bash
 npm run verify:sandbox --workspace worker
 ```
+
+### Time limits
+
+The worker needs Docker on a cgroup v2 host and refuses to start without it (`docker info` shows
+`Cgroup Version: 2`).
+
+| | CPU time | Wall-clock backstop | Over the limit |
+|---|---|---|---|
+| Program | the problem's limit | 3 x the limit + 2 s | TLE |
+| `g++` | 20 s | 60 s | CE |
+
+A busy loop is stopped 0.25 to 1.25 s of CPU time after its limit, because the kernel limit that stops
+it counts whole seconds. Programs that sleep, hang or use several processes run until the backstop.
+
+**The backstop is a trade-off.** A program with a 1 s limit can occupy the worker for 5 s by sleeping.
+Raising `WALL_LIMIT_FACTOR` or `WALL_LIMIT_EXTRA_MS` makes that longer. Lowering them makes a false TLE
+more likely on a busy machine: with the defaults, a program at its limit needs about a third of a CPU,
+or a little less.
+
+**Keep `JUDGE_CONCURRENCY` no higher than the number of CPUs.** More submissions than CPUs don't finish
+sooner, and each gets a smaller share, which brings the backstop closer. Sharing a CPU also raises CPU
+time itself, through shared caches and hyper-threads, so a solution very close to its limit can still
+fail on an overloaded machine.
 
 ### Benchmark the judge worker
 

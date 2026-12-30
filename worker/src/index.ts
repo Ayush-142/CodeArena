@@ -4,6 +4,7 @@ import { Worker } from 'bullmq';
 import { Problem } from './models/Problem.js';
 import { redisUrl, redisClient } from './redis.js';
 import { runSamples } from './run.js';
+import { assertDockerSupported } from './sandbox.js';
 import { writeRunRecord } from './runStore.js';
 import { recordRun, startWorkerHeartbeat } from './metrics.js';
 import { logger } from './logger.js';
@@ -31,6 +32,14 @@ const handlerWork = new Set<Promise<unknown>>();
 function trackHandlerWork(work: Promise<unknown>): void {
   handlerWork.add(work);
   void work.finally(() => handlerWork.delete(work));
+}
+
+try {
+  await assertDockerSupported();
+} catch (err) {
+  // Not the logger: its transport writes from another thread, so exiting would lose the message.
+  console.error(`worker not started: ${err instanceof Error ? err.message : err}`);
+  process.exit(1);
 }
 
 await mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/codearena');

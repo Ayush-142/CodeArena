@@ -8,12 +8,15 @@ import { BoundedOutput, readAtMost, truncateUtf8 } from './boundedOutput.js';
 import { positiveIntEnv } from './env.js';
 import { timeStep } from './timings.js';
 import {
-  WRAPPER_SCRIPT,
+  CPU_STAT_PATH,
+  InfrastructureError,
+  assertCgroupV2,
   classifyRun,
   isReusable,
   keepAliveSeconds,
   parseWrapperReport,
   runPhase,
+  wrapperScript,
   type RunPhase,
   type RunResult,
 } from './wrapper.js';
@@ -35,17 +38,46 @@ export interface RunLimits {
 
 const docker = new Docker();
 
-// Belt-and-braces over the precompiled-header fix in worker/judge/Dockerfile: even with the
-// PCH working, 20s leaves headroom for a slow box / cold image layer / an unusually large
-// real submission, without making a genuinely-hung compile wait too long. Env-configurable so
-// this can be tuned per-deploy without a code change.
-const COMPILE_TIMEOUT_MS = Number(process.env.COMPILE_TIMEOUT_MS) || 20_000;
+/**
+ * CPU time is read from cgroup v2 files, which a v1 host doesn't have. Checked once at startup:
+ * otherwise every single job would fail on such a host.
+ */
+export async function assertDockerSupported(): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('no answer within 15s')), 15_000);
+  });
+  let info: { CgroupVersion?: string };
+  try {
+    info = await Promise.race([docker.info(), timeout]);
+  } catch (err) {
+    throw new Error(`cannot reach Docker, which the judge needs: ${err instanceof Error ? err.message : err}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  assertCgroupV2(info.CgroupVersion);
+}
+
+// Belt-and-braces over the precompiled-header fix in worker/judge/Dockerfile: 20 s of CPU leaves
+// headroom for an unusually large real submission. The wall-clock limit is only a backstop for a
+// compiler that hangs, and long enough that a busy machine doesn't turn good code into CE.
+const COMPILE_CPU_LIMIT_SECONDS = positiveIntEnv('COMPILE_CPU_LIMIT_SECONDS', 20);
+const COMPILE_TIMEOUT_MS = positiveIntEnv('COMPILE_TIMEOUT_MS', 60_000);
 const COMPILE_MEMORY_MB = 512; // decoupled from the problem's runtime memory limit
-const COMPILE_KEEP_ALIVE_SECONDS = 60;
-// The time limit itself is applied to the wrapper's in-container measurement. This worker-side
-// kill, timed from the wrapper's start signal, is the backstop for programs that never exit.
-const RUN_KILL_GRACE_MS = 500;
-// How long Docker may take to launch a run's wrapper, or to report its exit once it is done.
+const COMPILE_KEEP_ALIVE_SECONDS = Math.ceil(COMPILE_TIMEOUT_MS / 1000) + 60;
+// Printed just before g++ starts, so a slow Docker isn't mistaken for a slow compile.
+const COMPILE_START = 'compile-start\n';
+// What g++ prints when RLIMIT_CPU ends one of its subprocesses with SIGXCPU.
+const CPU_LIMIT_PATTERN = /CPU time limit exceeded signal terminated program/;
+
+// The time limit applies to CPU time. This wall-clock backstop ends programs that sleep, hang or
+// split their work over several processes. A higher one tolerates a busier machine, but lets such a
+// program occupy the worker for longer.
+const WALL_LIMIT_FACTOR = positiveIntEnv('WALL_LIMIT_FACTOR', 3);
+const WALL_LIMIT_EXTRA_MS = positiveIntEnv('WALL_LIMIT_EXTRA_MS', 2_000);
+export const wallLimitMs = (timeLimitMs: number) => timeLimitMs * WALL_LIMIT_FACTOR + WALL_LIMIT_EXTRA_MS;
+// How long Docker may take to launch a command, or to report its exit once it is done. For a test
+// run, that is counted from its wall-clock limit, which the wrapper enforces itself.
 // Exceeding it is an infrastructure failure (the job throws and is retried), never a verdict.
 const DOCKER_STALL_TIMEOUT_MS = 15_000;
 // A submission printing more than this gets RE. Must stay above the largest expected output of
@@ -241,19 +273,38 @@ export async function compileCode(code: string): Promise<CompileResult> {
     const tarBuffer = await buildTar([{ name: 'main.cpp', content: code }]);
     await timeStep('copySource', () => container.putArchive(tarBuffer, { path: '/tmp' }));
 
+    // Only the soft limit, so that g++ gets SIGXCPU to report and not a plain SIGKILL. Submitted
+    // code doesn't run here, so nothing can raise it again.
+    const command = [
+      `ulimit -f ${COMPILE_FILE_BLOCKS}`,
+      `ulimit -S -t ${COMPILE_CPU_LIMIT_SECONDS}`,
+      `echo ${COMPILE_START.trim()} >&2`,
+      `exec g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`,
+    ].join(' && ');
+    let started = false;
     const compile = await timeStep('compile', () =>
       execBounded(
         container,
-        ['sh', '-c', `ulimit -f ${COMPILE_FILE_BLOCKS} && g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
+        ['sh', '-c', command],
         {
-          timeoutMs: COMPILE_TIMEOUT_MS,
+          timeoutMs: DOCKER_STALL_TIMEOUT_MS,
+          onStderr: (stderr) => {
+            if (started || !stderr.startsWith(COMPILE_START)) return undefined;
+            started = true;
+            return COMPILE_TIMEOUT_MS;
+          },
           maxStdoutBytes: MAX_COMPILE_ERROR_BYTES,
-          maxStderrBytes: MAX_COMPILE_ERROR_BYTES,
+          maxStderrBytes: COMPILE_START.length + MAX_COMPILE_ERROR_BYTES,
           // Noisy warnings must not fail a compile that would otherwise succeed.
           onStdoutOverflow: 'truncate',
         },
       ),
     );
+    if (!started) {
+      throw new InfrastructureError(
+        compile.kind === 'exited' ? `g++ was never started: ${compile.stderr}` : 'Docker stalled while starting g++',
+      );
+    }
     if (compile.kind !== 'exited') {
       // Explicit duration so this reads distinctly from a real compiler error — a bare
       // "compilation timed out" looks like it could be another flavor of CE at a glance.
@@ -261,7 +312,11 @@ export async function compileCode(code: string): Promise<CompileResult> {
     }
     if (compile.exitCode !== 0) {
       if (FILE_LIMIT_PATTERN.test(compile.stderr)) return { ok: false, compileError: BINARY_TOO_LARGE };
-      return { ok: false, compileError: truncateUtf8(compile.stderr || compile.stdout, MAX_COMPILE_ERROR_BYTES) };
+      const stderr = compile.stderr.slice(COMPILE_START.length);
+      if (CPU_LIMIT_PATTERN.test(stderr)) {
+        return { ok: false, compileError: `compilation used more than ${COMPILE_CPU_LIMIT_SECONDS}s of CPU time` };
+      }
+      return { ok: false, compileError: truncateUtf8(stderr || compile.stdout, MAX_COMPILE_ERROR_BYTES) };
     }
 
     const binaryTar = await timeStep('copyBinaryOut', async () => {
@@ -288,12 +343,17 @@ export async function compileCode(code: string): Promise<CompileResult> {
 // separate redesign.
 export class RunSandbox {
   private container: Docker.Container | undefined;
+  private readonly wallLimitMs: number;
 
   constructor(
     private readonly binaryTar: Buffer,
     private readonly limits: RunLimits,
     private readonly testCount: number,
-  ) {}
+    // Injectable so scripts/verify-sandbox.ts can check what happens when it can't be read.
+    private readonly cpuStatPath = CPU_STAT_PATH,
+  ) {
+    this.wallLimitMs = wallLimitMs(limits.timeLimitMs);
+  }
 
   async run(input: string): Promise<RunResult> {
     let reusable = false;
@@ -303,15 +363,16 @@ export class RunSandbox {
       await timeStep('copyInput', () => container.putArchive(inputTar, { path: '/tmp' }));
 
       const { timeLimitMs } = this.limits;
+      const script = wrapperScript(timeLimitMs, this.wallLimitMs, this.cpuStatPath);
       let phase = 'launching' as RunPhase;
       const run = await timeStep('exec', () =>
-        execBounded(container, ['bash', '-c', WRAPPER_SCRIPT], {
+        execBounded(container, ['bash', '-c', script], {
           timeoutMs: DOCKER_STALL_TIMEOUT_MS,
           onStderr: (stderr) => {
             const previous = phase;
             phase = runPhase(stderr);
             if (phase === previous) return undefined;
-            return phase === 'program' ? timeLimitMs + RUN_KILL_GRACE_MS : DOCKER_STALL_TIMEOUT_MS;
+            return phase === 'program' ? this.wallLimitMs + DOCKER_STALL_TIMEOUT_MS : DOCKER_STALL_TIMEOUT_MS;
           },
           maxStdoutBytes: MAX_STDOUT_BYTES,
           maxStderrBytes: MAX_WRAPPER_REPORT_BYTES,
@@ -321,25 +382,25 @@ export class RunSandbox {
       if (run.kind === 'overflow') {
         return { kind: 'output-limit', stdout: run.stdout };
       }
+      const inspect = async () => (await timeStep('inspect', () => container.inspect())).State;
       if (run.kind === 'timeout') {
-        if (phase !== 'program') {
-          throw new Error(`Docker stalled for ${DOCKER_STALL_TIMEOUT_MS}ms while ${phase} a test run`);
-        }
-        // Killed before the wrapper could report; the program ran for at least the limit.
-        return { kind: 'timeout', execTimeMs: timeLimitMs };
+        // Docker may never report the exit of an exec whose container is gone, which happens when
+        // the program's memory use gets the keep-alive process killed.
+        if (phase !== 'launching' && (await inspect()).OOMKilled) return { kind: 'oom' };
+        throw new InfrastructureError(`no report from a test run (${phase}), Docker or the machine stalled`);
       }
 
       const report = parseWrapperReport(run.stderr);
-      const oomKilled =
-        report && report.oomKills >= 0
-          ? report.oomKills > 0
-          : (await timeStep('inspect', () => container.inspect())).State.OOMKilled;
+      const state = report && report.oomKills >= 0 ? null : await inspect();
       const result = classifyRun({
         report,
+        stderr: run.stderr,
         wrapperExitCode: run.exitCode,
-        oomKilled,
+        oomKilled: state ? state.OOMKilled : report!.oomKills > 0,
+        containerRunning: state?.Running ?? true,
         stdout: run.stdout,
         timeLimitMs,
+        wallLimitMs: this.wallLimitMs,
       });
       reusable = isReusable(result, report);
       return result;
@@ -356,9 +417,9 @@ export class RunSandbox {
   }
 
   private async createContainer(): Promise<Docker.Container> {
-    const { memoryLimitMb, timeLimitMs } = this.limits;
+    const { memoryLimitMb } = this.limits;
     const container = await timeStep('runCreate', () =>
-      createSandboxContainer(memoryLimitMb, keepAliveSeconds(this.testCount, timeLimitMs, RUN_KILL_GRACE_MS)),
+      createSandboxContainer(memoryLimitMb, keepAliveSeconds(this.testCount, this.wallLimitMs)),
     );
     // Recorded before start() so run()'s cleanup removes it even if starting or copying fails.
     this.container = container;

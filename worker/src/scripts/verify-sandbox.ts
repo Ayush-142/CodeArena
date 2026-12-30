@@ -14,7 +14,7 @@ import { judge } from '../judge.js';
 import { runSamples } from '../run.js';
 import type { ProblemDoc } from '../models/Problem.js';
 import { readAtMost } from '../boundedOutput.js';
-import { compileCode, JUDGE_IMAGE, RunSandbox } from '../sandbox.js';
+import { assertDockerSupported, compileCode, JUDGE_IMAGE, RunSandbox } from '../sandbox.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const LIMITS = { timeLimitMs: 1000, memoryLimitMb: 256 };
@@ -145,7 +145,7 @@ int main() { if (!fork()) for (;;) memset(malloc(1 << 24), 1, 1 << 24); wait(nul
     ['RE (killed by SIGINT)', 'RE', '#include <csignal>\nint main() { raise(SIGINT); }'],
     ['CE', 'CE', 'int main() { return undefined_name; }'],
     ['forged report on stderr stays RE', 'RE', `#include <cstdio>
-int main() { fprintf(stderr, "judge-report exit=0 elapsed_ns=1000 procs=0 files=0 oom=0\\n"); puts("1"); return 1; }`],
+int main() { fprintf(stderr, "judge-report exit=0 cpu_ns=1000 wall_ns=1000 procs=0 files=0 oom=0\\n"); puts("1"); return 1; }`],
     ['AC reading /dev/stdin and writing /dev/stdout by path', 'AC', `#include <fstream>
 int main() { int x; std::ifstream("/dev/stdin") >> x; std::ofstream("/dev/stdout") << x; }`],
   ];
@@ -205,24 +205,42 @@ int main() { puts(open("${path}/.leak", O_CREAT | O_EXCL | O_RDWR, 0600) >= 0 ? 
 async function tampering(): Promise<void> {
   const code = `#include <cstdio>
 #include <csignal>
+#include <fstream>
 #include <string>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 int main() {
   std::string broke;
+  // First: anything opened below could itself become fd 3.
+  if (fcntl(3, F_GETFD) != -1) broke += "inherited-fd3 ";
   for (const char* f : {"/tmp/a.out", "/tmp/input.txt"}) {
     if (open(f, O_WRONLY) >= 0) broke += "write ";
     if (chmod(f, 0777) == 0) broke += "chmod ";
     if (rename(f, "/tmp/x") == 0) broke += "rename ";
     if (unlink(f) == 0) broke += "unlink ";
   }
-  std::string wrapper = "/proc/" + std::to_string(getppid());
-  if (kill(getppid(), 0) == 0 || kill(getppid(), SIGKILL) == 0) broke += "signal-wrapper ";
+  // The program's parent is \`timeout\`, whose parent is the wrapper.
+  int wrapperPid = 0;
+  std::ifstream stat("/proc/" + std::to_string(getppid()) + "/stat");
+  std::string skip; stat >> skip >> skip >> skip >> wrapperPid;
+  if (wrapperPid <= 1) broke += "no-wrapper-pid ";
+  for (int pid : {getppid(), wrapperPid}) {
+    if (kill(pid, 0) == 0 || kill(pid, SIGKILL) == 0) broke += "signal-parent ";
+  }
+  std::string wrapper = "/proc/" + std::to_string(wrapperPid);
+  for (const char* f : {"cpu.stat", "cpu.max", "cgroup.procs"}) {
+    if (open((std::string("/sys/fs/cgroup/") + f).c_str(), O_WRONLY) >= 0) broke += "write-cgroup ";
+  }
+  if (mkdir("/sys/fs/cgroup/x", 0777) == 0) broke += "new-cgroup ";
+  rlimit cpu; getrlimit(RLIMIT_CPU, &cpu);
+  if (cpu.rlim_max != 2) broke += "cpu-limit-not-set ";
+  cpu.rlim_cur = cpu.rlim_max = RLIM_INFINITY;
+  if (setrlimit(RLIMIT_CPU, &cpu) == 0) broke += "raise-cpu-limit ";
   if (kill(1, SIGKILL) == 0) broke += "signal-init ";
   if (open((wrapper + "/fd/3").c_str(), O_WRONLY) >= 0 || open((wrapper + "/mem").c_str(), O_RDWR) >= 0) broke += "wrapper-fd ";
-  if (fcntl(3, F_GETFD) != -1) broke += "inherited-fd3 ";
   if (setuid(0) == 0) broke += "setuid ";
   if (getgroups(0, nullptr) != 0) broke += "groups ";
   if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) broke += "new-privs ";
@@ -264,8 +282,8 @@ int main() {
         const dirty = await sandbox.run(mode);
         const wallMs = Date.now() - started;
         const next = await sandbox.run('ok');
-        // PID 1, the wrapper and the program itself: anything more leaked from the first run.
-        const ok = next.kind === 'exited' && next.exitCode === 0 && next.stdout === 'procs=3';
+        // PID 1, the wrapper, its `timeout` and the program itself: anything more leaked from the first run.
+        const ok = next.kind === 'exited' && next.exitCode === 0 && next.stdout === 'procs=4';
         check(`${mode}: next test unaffected`, ok, { dirty: dirty.kind, wallMs, next });
       }),
     ),
@@ -351,20 +369,149 @@ int main() {
   check('huge warnings do not fail a good compile', noisy.ok);
 }
 
+// Uses `ms` of CPU by its own clock, then answers correctly.
+const burn = (ms: number) => `#include <ctime>
+#include <cstdio>
+int main() { volatile long x = 0; while (clock() < ${ms} / 1000.0 * CLOCKS_PER_SEC) for (int i = 0; i < 100000; i++) x = x + 1; puts("1"); }`;
+const one = async () => '1';
+
+/** Runs body while containers that each compete like another judge run keep every CPU busy. */
+async function withBusyCpus<T>(body: () => Promise<T>): Promise<T> {
+  const { NCPU } = await docker.info();
+  const hogs = await Promise.all(
+    Array.from({ length: 2 * NCPU }, () =>
+      // Ends by itself, in case this script is killed.
+      docker.createContainer({ Image: JUDGE_IMAGE, Cmd: ['timeout', '120', 'sh', '-c', 'while :; do :; done'] }),
+    ),
+  );
+  try {
+    await Promise.all(hogs.map((c) => c.start()));
+    return await body();
+  } finally {
+    await Promise.all(hogs.map((c) => c.remove({ force: true })));
+  }
+}
+
+async function busyMachine(): Promise<void> {
+  await withBusyCpus(async () => {
+    const limits = makeProblem('busy', LIMITS, ['1', '2', '3']);
+    const near = await judge(burn(800), limits, one);
+    check('0.8 s of CPU with a 1 s limit is AC on a busy machine', near.verdict === 'AC', near);
+    const loop = await judge('int main() { for (;;); }', limits, one);
+    check('busy loop is still TLE on a busy machine', loop.verdict === 'TLE', loop);
+  });
+}
+
+// About 8 s of CPU for g++, so well over 20 s of wall time when the CPUs are shared.
+const SLOW_TO_COMPILE = `#include <bits/stdc++.h>
+constexpr int work(int n) { int x = 0; for (int i = 0; i < n; i++) x = (x * 31 + i) % 1000003; return x; }
+${Array.from({ length: 21 }, (_, i) => `constexpr int v${i} = work(${250_000 + i});`).join('\n')}
+int main() { std::cout << (v0 > 0 ? 1 : 1); }`;
+
+async function busyCompile(): Promise<void> {
+  const idleStart = Date.now();
+  const idle = await compileCode(SLOW_TO_COMPILE);
+  const idleMs = Date.now() - idleStart;
+  const start = Date.now();
+  const busy = await withBusyCpus(() => compileCode(SLOW_TO_COMPILE));
+  const detail = { idleMs, busyMs: Date.now() - start, error: busy.ok ? undefined : busy.compileError.slice(0, 200) };
+  check('slow but correct compile succeeds on a busy machine', idle.ok && busy.ok, detail);
+}
+
+async function endlessCompile(): Promise<void> {
+  const start = Date.now();
+  const result = await compileCode(`constexpr long f(long n) { long x = 0; for (long i = 0; i < n; i++) x ^= i; return x; }
+${Array.from({ length: 400 }, (_, i) => `static_assert(f(${260_000 + i}) >= 0);`).join('\n')}
+int main() {}`);
+  const seconds = (Date.now() - start) / 1000;
+  const ok = !result.ok && /more than 20s of CPU time/.test(result.compileError) && seconds < 40;
+  check('compile over its CPU limit -> CE that says so', ok, { seconds, error: result.ok ? 'compiled' : result.compileError.slice(0, 200) });
+}
+
+async function timeLimits(): Promise<void> {
+  // [name, source, longest acceptable wall time of the run in ms, expected CPU time range in ms]
+  const cases: [string, string, number, [number, number]][] = [
+    ['busy loop', 'int main() { for (;;); }', 4000, [1001, 2600]],
+    ['busy loop that ignores SIGXCPU', '#include <csignal>\nint main() { signal(SIGXCPU, SIG_IGN); for (;;); }', 4000, [1001, 2600]],
+    ['sleeping program', '#include <unistd.h>\nint main() { for (;;) pause(); }', 7000, [0, 200]],
+    ['4 busy processes', '#include <unistd.h>\nint main() { fork(); fork(); for (;;); }', 7000, [1001, 5500]],
+    ['4 processes, each within the limit', `#include <unistd.h>
+#include <sys/wait.h>
+#include <ctime>
+int main() { for (int i = 0; i < 4; i++) if (!fork()) { while (clock() < 0.5 * CLOCKS_PER_SEC); return 0; } while (wait(0) > 0); }`, 7000, [1900, 2600]],
+    ['4 threads, 2 s of CPU together', `#include <pthread.h>
+#include <ctime>
+void* work(void*) { while (clock() < 2 * CLOCKS_PER_SEC); return 0; }
+int main() { pthread_t t[4]; for (auto& x : t) pthread_create(&x, 0, work, 0); for (auto& x : t) pthread_join(x, 0); }`, 7000, [1500, 2600]],
+    ['detached child does the work', `#include <unistd.h>
+#include <ctime>
+int main() { if (!fork()) { setsid(); if (!fork()) for (;;); return 0; } sleep(3); }`, 7000, [1001, 3500]],
+  ];
+  // One at a time: each one's wall time is part of what is checked.
+  for (const [name, code, maxWallMs, [low, high]] of cases) {
+    await withSandbox(code, async (sandbox) => {
+      const start = Date.now();
+      const result = await sandbox.run('');
+      const wallMs = Date.now() - start;
+      const cpu = result.execTimeMs ?? -1;
+      check(`TLE: ${name}`, result.kind === 'timeout' && wallMs < maxWallMs && cpu >= low && cpu <= high, { ...result, wallMs });
+    });
+  }
+}
+
+async function firstAttempt(): Promise<void> {
+  const cases: [string, string[], string][] = [
+    ['fork bomb', ['TLE', 'RE'], '#include <unistd.h>\nint main() { for (;;) fork(); }'],
+    ['memory bomb', ['MLE'], '#include <cstring>\n#include <cstdlib>\nint main() { for (;;) memset(malloc(1 << 24), 1, 1 << 24); }'],
+    ['memory bomb in every process', ['MLE', 'TLE'], `#include <cstring>
+#include <cstdlib>
+#include <unistd.h>
+int main() { for (int i = 0; i < 5; i++) fork(); for (;;) { void* p = malloc(1 << 20); if (p) memset(p, 1, 1 << 20); } }`],
+    ['output flood', ['RE'], '#include <cstdio>\nint main() { for (;;) puts("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"); }'],
+    ['output flood from many processes', ['RE'], '#include <cstdio>\n#include <unistd.h>\nint main() { for (int i = 0; i < 5; i++) fork(); for (;;) puts("yyyyyyyyyyyyyyyy"); }'],
+  ];
+  for (const [name, expected, code] of cases) {
+    const start = Date.now();
+    const result = await judge(code, makeProblem('hostile', LIMITS, ['1']), one).catch((err) => ({ verdict: `threw: ${err}` }));
+    const ok = expected.includes(result.verdict);
+    check(`verdict on the first attempt: ${name}`, ok, { ...result, output: undefined, wallMs: Date.now() - start });
+  }
+}
+
+async function unreadableCpu(): Promise<void> {
+  const sandbox = new RunSandbox(await build(ECHO), LIMITS, 1, '/sys/fs/cgroup/missing');
+  const outcome = await sandbox.run('1').then((r) => r.kind, (err) => String(err));
+  await sandbox.close();
+  check('unreadable CPU usage fails the job, gives no verdict', /cannot read the CPU usage/.test(outcome), outcome);
+}
+
 const preexisting = new Set(await judgeContainers());
 const started = Date.now();
 
-// Groups run one after another on purpose: overlapping them overloads the Docker VM, and slow
-// programs then get (correct) TLEs that look like failures. Takes about two minutes, mostly the
-// 500 trivial runs, whose rate is limited by the Docker daemon.
-await containerCount();
-await outputCap();
-await binaryCap();
-await tampering();
-await trivialRuns();
-await Promise.all(['is-prime', 'two-sum', 'longest-increasing-subsequence'].map(solutions));
-await verdicts();
-await Promise.all([sampleTimeout(), isolation(), leftoverProcesses()]);
+// Groups run one after another on purpose: overlapping them overloads the Docker VM, and the checks
+// on wall time then fail. Takes about five minutes. Name groups to run only those:
+//   npm run verify:sandbox --workspace worker -- timeLimits busyMachine
+const groups: Record<string, () => Promise<unknown>> = {
+  timeLimits,
+  busyMachine,
+  busyCompile,
+  endlessCompile,
+  firstAttempt,
+  unreadableCpu,
+  containerCount,
+  outputCap,
+  binaryCap,
+  tampering,
+  trivialRuns,
+  solutions: () => Promise.all(['is-prime', 'two-sum', 'longest-increasing-subsequence'].map(solutions)),
+  verdicts,
+  isolation: () => Promise.all([sampleTimeout(), isolation(), leftoverProcesses()]),
+};
+const chosen = process.argv.slice(2);
+const unknown = chosen.filter((name) => !(name in groups));
+if (unknown.length) throw new Error(`unknown group(s): ${unknown.join(', ')}; there are ${Object.keys(groups).join(', ')}`);
+await assertDockerSupported();
+for (const [name, body] of Object.entries(groups)) if (!chosen.length || chosen.includes(name)) await body();
 
 const left = (await judgeContainers()).filter((id) => !preexisting.has(id));
 check('no judge containers left behind', left.length === 0, left);
