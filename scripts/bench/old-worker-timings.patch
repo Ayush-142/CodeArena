@@ -1,0 +1,207 @@
+diff --git a/worker/src/index.ts b/worker/src/index.ts
+index 36c6133..f1ded18 100644
+--- a/worker/src/index.ts
++++ b/worker/src/index.ts
+@@ -10,6 +10,7 @@ import { runSamples } from './run.js';
+ import { writeRunRecord } from './runStore.js';
+ import { recordVerdict, recordRun, recordJudgeLatency, startWorkerHeartbeat } from './metrics.js';
+ import { logger } from './logger.js';
++import { recordSteps, timeStep } from './timings.js';
+ 
+ interface SubmissionJobData {
+   submissionId: string;
+@@ -36,20 +37,20 @@ await import('./integrity.js');
+ 
+ const worker = new Worker<SubmissionJobData>(
+   'submissions',
+-  async (job) => {
++  (job) => { const queueWaitMs = Date.now() - job.timestamp; return recordSteps(async () => {
+     // Bound once per job — every log line below carries submissionId, the correlation id
+     // threaded across api/worker/socket logs for this submission (ARCHITECTURE.md §13).
+     const log = logger.child({ submissionId: job.data.submissionId });
+ 
+-    const submission = await Submission.findById(job.data.submissionId);
++    const submission = await timeStep('mongo', async () => Submission.findById(job.data.submissionId));
+     if (!submission) {
+       throw new Error(`submission ${job.data.submissionId} not found`);
+     }
+ 
+     submission.status = 'running';
+-    await submission.save();
++    await timeStep('mongo', () => submission.save());
+ 
+-    const problem = await Problem.findById(submission.problemId);
++    const problem = await timeStep('mongo', async () => Problem.findById(submission.problemId));
+     if (!problem) {
+       throw new Error(`problem ${submission.problemId} not found`);
+     }
+@@ -61,23 +62,25 @@ const worker = new Worker<SubmissionJobData>(
+     submission.execTimeMs = result.execTimeMs;
+     submission.output = result.output;
+     submission.compileError = result.compileError;
+-    await submission.save();
++    await timeStep('mongo', () => submission.save());
+ 
+-    await redisClient.publish(
++    await timeStep('redis', () => redisClient.publish(
+       'ch:verdicts',
+       JSON.stringify({
+         submissionId: job.data.submissionId,
+         userId: submission.userId.toString(),
+         verdict: result.verdict,
+       }),
+-    );
++    ));
+ 
+     log.info({ verdict: result.verdict, execTimeMs: result.execTimeMs }, 'verdict recorded');
+ 
+     // Metrics must never fail the judge job — same posture as contest scoring below.
+     try {
+-      await recordVerdict(result.verdict);
+-      await recordJudgeLatency(job.timestamp);
++      await timeStep('redis', async () => {
++        await recordVerdict(result.verdict);
++        await recordJudgeLatency(job.timestamp);
++      });
+     } catch (err) {
+       log.error({ err }, 'metrics recording failed');
+     }
+@@ -86,13 +89,13 @@ const worker = new Worker<SubmissionJobData>(
+     // BullMQ to re-run compile+sandbox+run for something that already has a verdict.
+     // Any missed increment self-heals at the next leaderboard rebuild/finalization.
+     try {
+-      await scoreContestSubmission(submission);
++      await timeStep('scoring', () => scoreContestSubmission(submission));
+     } catch (err) {
+       log.error({ err }, 'contest scoring failed');
+     }
+ 
+     return { verdict: result.verdict };
+-  },
++  }, (timings) => logger.info({ submissionId: job.data.submissionId, queueWaitMs, ...timings }, 'submission timings')); },
+   { connection: { url: redisUrl }, prefix: 'queue' },
+ );
+ 
+diff --git a/worker/src/judge.ts b/worker/src/judge.ts
+index 0496056..e2bdfa5 100644
+--- a/worker/src/judge.ts
++++ b/worker/src/judge.ts
+@@ -3,6 +3,7 @@ import type { Verdict } from './models/Submission.js';
+ import { compileCode, runTest } from './sandbox.js';
+ import { getTestFile } from './testcases.js';
+ import { compareOutput } from './compare.js';
++import { timeStep } from './timings.js';
+ 
+ export interface JudgeResult {
+   verdict: Verdict;
+@@ -25,10 +26,12 @@ export async function judge(
+ 
+   for (let i = 0; i < problem.testcases.length; i++) {
+     const testcase = problem.testcases[i];
+-    const [input, expectedOutput] = await Promise.all([
+-      getTestFile(problem.slug, `${testcase.key}.in`, testcase.inputKey),
+-      getTestFile(problem.slug, `${testcase.key}.out`, testcase.outputKey),
+-    ]);
++    const [input, expectedOutput] = await timeStep('testFiles', () =>
++      Promise.all([
++        getTestFile(problem.slug, `${testcase.key}.in`, testcase.inputKey),
++        getTestFile(problem.slug, `${testcase.key}.out`, testcase.outputKey),
++      ]),
++    );
+ 
+     const start = Date.now();
+     const result = await runTest(compiled.binaryTar, input, {
+diff --git a/worker/src/sandbox.ts b/worker/src/sandbox.ts
+index bf3ae74..d8c3365 100644
+--- a/worker/src/sandbox.ts
++++ b/worker/src/sandbox.ts
+@@ -4,6 +4,7 @@ import * as tar from 'tar-stream';
+ import { readFileSync } from 'node:fs';
+ import { fileURLToPath } from 'node:url';
+ import { dirname, join } from 'node:path';
++import { timeStep } from './timings.js';
+ 
+ export interface CompileSuccess {
+   ok: true;
+@@ -164,19 +165,19 @@ function createSandboxContainer(memoryLimitMb: number) {
+ }
+ 
+ export async function compileCode(code: string): Promise<CompileResult> {
+-  const container = await createSandboxContainer(COMPILE_MEMORY_MB);
++  const container = await timeStep('compileCreate', () => createSandboxContainer(COMPILE_MEMORY_MB));
+ 
+   try {
+-    await container.start();
++    await timeStep('compileStart', () => container.start());
+ 
+     const tarBuffer = await buildTar([{ name: 'main.cpp', content: code }]);
+-    await container.putArchive(tarBuffer, { path: '/tmp' });
++    await timeStep('copySource', () => container.putArchive(tarBuffer, { path: '/tmp' }));
+ 
+-    const compile = await execWithTimeout(
++    const compile = await timeStep('compile', () => execWithTimeout(
+       container,
+       ['sh', '-c', `g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
+       COMPILE_TIMEOUT_MS,
+-    );
++    ));
+     if (compile === 'timeout') {
+       // Explicit duration so this reads distinctly from a real compiler error — a bare
+       // "compilation timed out" looks like it could be another flavor of CE at a glance.
+@@ -186,11 +187,12 @@ export async function compileCode(code: string): Promise<CompileResult> {
+       return { ok: false, compileError: compile.stderr || compile.stdout };
+     }
+ 
+-    const archiveStream = await container.getArchive({ path: '/tmp/a.out' });
+-    const binaryTar = await streamToBuffer(archiveStream);
++    const binaryTar = await timeStep('copyBinaryOut', async () =>
++      streamToBuffer(await container.getArchive({ path: '/tmp/a.out' })),
++    );
+     return { ok: true, binaryTar };
+   } finally {
+-    await container.remove({ force: true }).catch(() => {});
++    await timeStep('compileCleanup', () => container.remove({ force: true })).catch(() => {});
+   }
+ }
+ 
+@@ -205,25 +207,25 @@ export async function runTest(
+   input: string,
+   limits: RunLimits,
+ ): Promise<RunResult> {
+-  const container = await createSandboxContainer(limits.memoryLimitMb);
++  const container = await timeStep('runCreate', () => createSandboxContainer(limits.memoryLimitMb));
+ 
+   try {
+-    await container.start();
++    await timeStep('runStart', () => container.start());
+ 
+-    await container.putArchive(binaryTar, { path: '/tmp' });
++    await timeStep('copyBinaryIn', () => container.putArchive(binaryTar, { path: '/tmp' }));
+     const inputTar = await buildTar([{ name: 'input.txt', content: input }]);
+-    await container.putArchive(inputTar, { path: '/tmp' });
++    await timeStep('copyInput', () => container.putArchive(inputTar, { path: '/tmp' }));
+ 
+-    const run = await execWithTimeout(
++    const run = await timeStep('exec', () => execWithTimeout(
+       container,
+       ['sh', '-c', '/tmp/a.out < /tmp/input.txt'],
+       limits.timeLimitMs,
+-    );
++    ));
+     if (run === 'timeout') {
+       return { kind: 'timeout' };
+     }
+ 
+-    const info = await container.inspect();
++    const info = await timeStep('inspect', () => container.inspect());
+     if (info.State.OOMKilled) {
+       return { kind: 'oom' };
+     }
+@@ -235,6 +237,6 @@ export async function runTest(
+     // TODO(ARCHITECTURE.md): harden the container with ReadonlyRootfs + a tmpfs
+     // mount for /tmp and a non-root User instead of running as root on a
+     // writable filesystem.
+-    await container.remove({ force: true }).catch(() => {});
++    await timeStep('runCleanup', () => container.remove({ force: true })).catch(() => {});
+   }
+ }

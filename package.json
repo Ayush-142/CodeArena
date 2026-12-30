@@ -17,6 +17,7 @@
     "simulate-contest": "npm --workspace api run simulate-contest --",
     "recover": "npm --workspace api run recover",
     "benchmark:local": "tsx scripts/local-benchmark.ts",
+    "timings:local": "tsx scripts/step-timings.ts",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "lint": "npm run lint --workspaces --if-present"

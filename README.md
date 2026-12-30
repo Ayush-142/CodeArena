@@ -122,8 +122,8 @@ running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
 
 ### Local before/after: judge worker
 
-**No reliable result yet.** `npm run benchmark:local` compares the worker on `main` (A) with this
-branch's at concurrency 1 (B) and 2 (C). The first full attempt, on 2026-12-30, stopped after 6 of 9
+**No reliable result yet.** `npm run benchmark:local` compares the worker from before the
+reusable sandbox (A) with the current one at concurrency 1 (B) and 2 (C). The first full attempt, on 2026-12-30, stopped after 6 of 9
 runs. The laptop was short of memory, one run of A was invalid, and C alone ranged from 8.6 to 14.9
 verdicts/min between rounds, so the numbers don't support a conclusion about any of the setups.
 
@@ -253,19 +253,21 @@ npm run verify:sandbox --workspace worker
 npm run benchmark:local                              # the full comparison
 npm run benchmark:local -- --minutes=1 --rounds=1    # a quick trial
 npm run benchmark:local -- --cleanup                 # only needed if a run was force-killed
+npm run timings:local                                # time per judging step, old and new worker
 ```
 
-This compares the worker on `main` with the one in your checkout (`--base=<commit>` compares with
-another version). It needs only Docker and `npm install`: it starts its own stack, on ports 13001
-and 13002, and removes it afterwards without touching other containers or volumes. It refuses a
-non-local `BASE_URL`. Results go to `scripts/results/`. Allow about 2 hours for the full
-comparison, and close other programs first: low memory makes the results noise.
+Both compare the worker from before the reusable sandbox (a fixed commit) with the one in your
+checkout; `benchmark:local` also takes `--base=<commit>`. They need only Docker and `npm install`:
+they start their own stack, on ports 13001 to 13003, and remove it afterwards without touching other
+containers or volumes. `benchmark:local` refuses a non-local `BASE_URL`. Results go to
+`scripts/results/`. Allow about 2 hours for the full comparison, and close other programs first: low
+memory makes the results noise.
 
 ### GitHub Codespaces
 
 `.devcontainer/` provides Node 22 and a Docker daemon on a 2-core / 8 GB machine. It has
-not been tested on Codespaces itself. The container builds and starts locally with the Dev Containers
-CLI, but the app and the benchmark have not been run in it.
+not been tested on Codespaces itself. Locally, the container starts with the Dev Containers CLI and
+the app runs in it as described above; the benchmark has not been run in it.
 
 ## Docs
 

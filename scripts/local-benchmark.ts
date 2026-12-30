@@ -1,6 +1,6 @@
 // Before/after benchmark of the judge worker, on this machine, in a throwaway Docker stack:
 //
-//   A. worker from --base (default: main), concurrency 1
+//   A. worker from --base (default: the version before the reusable sandbox), concurrency 1
 //   B. worker from the current checkout, JUDGE_CONCURRENCY=1
 //   C. worker from the current checkout, JUDGE_CONCURRENCY=2
 //
@@ -19,13 +19,10 @@
 //
 // Env: BASE_URL (default http://127.0.0.1:13001) picks the port the benchmark's own API is
 // published on; anything but a loopback address is refused.
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { join } from 'node:path';
 import {
   analyseRun,
   botsWereTheLimit,
@@ -37,18 +34,33 @@ import {
   type SetupId,
 } from '../api/src/scripts/benchmarkReport.js';
 import type { LoadWindowResult } from '../api/src/scripts/simulate-contest.js';
-
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const COMPOSE_FILE = join(ROOT, 'scripts/bench/compose.yml');
-// The loader, not the tsx command: that starts a second process, which can outlive a Ctrl+C.
-const TSX_LOADER = pathToFileURL(join(ROOT, 'node_modules/tsx/dist/loader.mjs')).href;
-const PROJECT = 'codearena-bench'; // also set as `name:` in the compose file
-const TEMP_PREFIX = 'codearena-bench-';
-const JUDGE_LABEL = 'codearena.benchmark=judge';
-const JUDGE_IMAGE = 'codearena-judge:12-bookworm'; // fixed name, see worker/src/sandbox.ts
-const API_IMAGE = 'codearena-bench-api';
-const BASE_WORKER_IMAGE = 'codearena-bench-worker-base';
-const BRANCH_WORKER_IMAGE = 'codearena-bench-worker-branch';
+import {
+  API_IMAGE,
+  BASE_WORKER_IMAGE,
+  BRANCH_WORKER_IMAGE,
+  JUDGE_IMAGE,
+  OLD_WORKER_SHA,
+  ROOT,
+  TEMP_PREFIX,
+  TEMP_ROOT,
+  TSX_LOADER,
+  arg,
+  assertLocalDocker,
+  assertNoLeftovers,
+  capture,
+  children,
+  cleanup,
+  compose,
+  configureStack,
+  isInterrupted,
+  lines,
+  log,
+  positiveInt,
+  resetRedis,
+  run,
+  runMain,
+  sleep,
+} from './bench/stack.js';
 
 const BOTS = 15;
 const AUTH_BATCH = 8; // under rl:auth's 10 attempts / 15 min / IP
@@ -63,79 +75,10 @@ const ROUND_ORDERS: SetupId[][] = [
   ['B', 'C', 'A'],
 ];
 
-function arg(name: string): string | undefined {
-  return process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
-}
-function positiveInt(name: string, fallback: number): number {
-  const value = Number(arg(name) ?? fallback);
-  if (!Number.isInteger(value) || value < 1) throw new Error(`--${name} must be a positive integer`);
-  return value;
-}
 const MINUTES = positiveInt('minutes', 5);
 const ROUNDS = positiveInt('rounds', 3);
-const BASE_REF = arg('base') ?? 'main';
+const BASE_REF = arg('base') ?? OLD_WORKER_SHA;
 const FULL = MINUTES === 5 && ROUNDS === 3;
-
-const log = (message: string) => console.log(message);
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-// --- Processes ---------------------------------------------------------------------------------
-
-const children = new Set<ChildProcess>();
-let interrupted = false;
-
-async function capture(command: string, args: string[], cwd = ROOT): Promise<string> {
-  const { stdout } = await promisify(execFile)(command, args, { cwd, maxBuffer: 64 * 1024 * 1024 });
-  return stdout.trim();
-}
-const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
-
-/** Runs a command, returning its output; the output is also passed to onLine as it arrives. */
-function run(
-  command: string,
-  args: string[],
-  { env, cwd = ROOT, onLine }: { env?: NodeJS.ProcessEnv; cwd?: string; onLine?: (line: string) => void } = {},
-): Promise<string> {
-  if (interrupted) return Promise.reject(new Error('interrupted'));
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: env ?? process.env, stdio: ['ignore', 'pipe', 'pipe'] });
-    children.add(child);
-    let output = '';
-    let partial = '';
-    const onData = (chunk: Buffer) => {
-      output += chunk;
-      const parts = (partial + chunk).split(/\r?\n/);
-      partial = parts.pop()!;
-      if (onLine) parts.forEach(onLine);
-    };
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
-    child.on('error', reject);
-    child.on('close', (code) => {
-      children.delete(child);
-      if (code === 0) resolve(output);
-      else reject(new Error(`${command} ${args.slice(0, 6).join(' ')}... exited with ${code}\n${output.slice(-3000)}`));
-    });
-  });
-}
-
-const jwtSecret = randomBytes(32).toString('hex');
-let composeEnv: NodeJS.ProcessEnv = { ...process.env };
-function compose(...args: string[]): Promise<string> {
-  return run('docker', ['compose', '-p', PROJECT, '-f', COMPOSE_FILE, ...args], { env: composeEnv });
-}
-function configureStack(apiPort: number, redisPort: number, workerImage: string, concurrency: number): void {
-  composeEnv = {
-    ...process.env,
-    BENCH_API_PORT: String(apiPort),
-    BENCH_REDIS_PORT: String(redisPort),
-    BENCH_JWT_SECRET: jwtSecret,
-    BENCH_WORKER_IMAGE: workerImage,
-    BENCH_JUDGE_CONCURRENCY: String(concurrency),
-  };
-}
-
-// --- Safety checks -----------------------------------------------------------------------------
 
 function localBaseUrl(): URL {
   const url = new URL(process.env.BASE_URL ?? 'http://127.0.0.1:13001');
@@ -144,85 +87,6 @@ function localBaseUrl(): URL {
   }
   if (url.protocol !== 'http:' || !url.port) throw new Error('BASE_URL must look like http://127.0.0.1:<port>');
   return url;
-}
-
-async function assertLocalDocker(): Promise<void> {
-  const endpoint =
-    process.env.DOCKER_HOST ?? (await capture('docker', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}']));
-  if (!/^(unix|npipe):/.test(endpoint)) throw new Error('refusing to run: Docker is pointed at a remote host');
-  await capture('docker', ['info', '--format', '{{.ServerVersion}}']); // clear error if it isn't running
-}
-
-const projectFilter = ['--filter', `label=com.docker.compose.project=${PROJECT}`];
-
-async function findLeftovers(): Promise<string[]> {
-  const [containers, judges, volumes, networks, worktrees] = await Promise.all([
-    capture('docker', ['ps', '-aq', ...projectFilter]),
-    capture('docker', ['ps', '-aq', '--filter', `label=${JUDGE_LABEL}`]),
-    capture('docker', ['volume', 'ls', '-q', ...projectFilter]),
-    capture('docker', ['network', 'ls', '-q', ...projectFilter]),
-    benchmarkWorktrees(),
-  ]);
-  return [
-    ...lines(containers).map((id) => `container ${id}`),
-    ...lines(judges).map((id) => `judge container ${id}`),
-    ...lines(volumes).map((name) => `volume ${name}`),
-    ...lines(networks).map((id) => `network ${id}`),
-    ...worktrees.map((path) => `worktree ${path}`),
-    ...tempFolders().map((path) => `folder ${path}`),
-  ];
-}
-
-const TEMP_ROOT = realpathSync(os.tmpdir());
-function tempFolders(): string[] {
-  return readdirSync(TEMP_ROOT)
-    .filter((name) => name.startsWith(TEMP_PREFIX))
-    .map((name) => join(TEMP_ROOT, name));
-}
-
-async function benchmarkWorktrees(): Promise<string[]> {
-  return lines(await capture('git', ['worktree', 'list', '--porcelain']))
-    .filter((line) => line.startsWith('worktree '))
-    .map((line) => line.slice('worktree '.length))
-    .filter((path) => basename(dirname(path)).startsWith(TEMP_PREFIX) && basename(path) === 'base');
-}
-
-async function cleanup(): Promise<void> {
-  log('\ncleaning up the benchmark stack...');
-  const attempt = async (what: string, action: () => Promise<unknown>) => {
-    try {
-      await action();
-    } catch (err) {
-      log(`  [warn] could not remove ${what}: ${err instanceof Error ? err.message.split('\n')[0] : err}`);
-    }
-  };
-  // The worker first, so that it can't create another judge container after they're removed.
-  await attempt('worker', async () => {
-    const ids = lines(await capture('docker', ['ps', '-aq', ...projectFilter, '--filter', 'label=com.docker.compose.service=worker']));
-    if (ids.length) await capture('docker', ['rm', '-f', ...ids]);
-  });
-  await attempt('judge containers', async () => {
-    const ids = lines(await capture('docker', ['ps', '-aq', '--filter', `label=${JUDGE_LABEL}`]));
-    if (ids.length) await capture('docker', ['rm', '-f', ...ids]);
-  });
-  await attempt('stack', () => capture('docker', ['compose', '-p', PROJECT, 'down', '-v', '--remove-orphans', '--timeout', '5']));
-  await attempt('volumes', async () => {
-    const names = lines(await capture('docker', ['volume', 'ls', '-q', ...projectFilter]));
-    if (names.length) await capture('docker', ['volume', 'rm', ...names]);
-  });
-  for (const image of [API_IMAGE, BASE_WORKER_IMAGE, BRANCH_WORKER_IMAGE]) {
-    await attempt(image, async () => {
-      if (await capture('docker', ['image', 'ls', '-q', image])) await capture('docker', ['image', 'rm', image]);
-    });
-  }
-  for (const path of await benchmarkWorktrees()) {
-    await attempt(`worktree ${path}`, () => capture('git', ['worktree', 'remove', '--force', path]));
-  }
-  for (const path of tempFolders()) {
-    await attempt(`folder ${path}`, async () => rmSync(path, { recursive: true, force: true }));
-  }
-  const left = await findLeftovers();
-  log(left.length ? `  [warn] still present: ${left.join(', ')}` : '  nothing left behind');
 }
 
 // --- The benchmark -----------------------------------------------------------------------------
@@ -261,10 +125,6 @@ async function api(baseUrl: string, method: string, path: string, options: { coo
   return { body, cookie: res.headers.get('set-cookie')?.split(';')[0] };
 }
 
-// Clears rate limits, old jobs, metrics and the previous worker's heartbeat. Only ever called on
-// the benchmark's own Redis container.
-const resetRedis = () => compose('exec', '-T', 'redis', 'redis-cli', 'FLUSHALL');
-
 async function waitForWorker(baseUrl: string): Promise<void> {
   for (let i = 0; i < 60; i++) {
     const ready = await api(baseUrl, 'GET', '/ready');
@@ -287,13 +147,7 @@ async function main(): Promise<void> {
   if (perBotSubmissions > HOURLY_SUBMISSION_LIMIT) {
     throw new Error(`--minutes=${MINUTES} would exceed the API's ${HOURLY_SUBMISSION_LIMIT} submissions/hour/user limit; use 5 or less`);
   }
-  const leftovers = await findLeftovers();
-  if (leftovers.length) {
-    throw new Error(
-      `another benchmark is running, or a killed one left something behind:\n  ${leftovers.join('\n  ')}\n` +
-        'If none is running, remove these with: npm run benchmark:local -- --cleanup',
-    );
-  }
+  await assertNoLeftovers();
 
   const git = (...args: string[]) => capture('git', args);
   // A fresh clone of another branch (e.g. a Codespace) has origin/main but no local main.
@@ -450,7 +304,7 @@ async function main(): Promise<void> {
           analysed = analyseRun(round, id, result, memory.stop());
         } catch (err) {
           const runMemory = memory?.stop() ?? { workerPeakMemoryMb: null, hostMinFreeMemoryMb: os.freemem() / 1048576 };
-          if (interrupted) throw err;
+          if (isInterrupted()) throw err;
           output = err instanceof Error ? err.message : String(err);
           analysed = failedRun(round, id, 'see the output below', runMemory);
         }
@@ -498,20 +352,4 @@ async function main(): Promise<void> {
   }
 }
 
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, () => {
-    if (interrupted) return;
-    interrupted = true;
-    log(`\n${signal}: stopping the benchmark...`);
-    // Ending the current child makes main() fail and run its cleanup.
-    for (const child of children) child.kill();
-  });
-}
-
-try {
-  await main();
-} catch (err) {
-  if (interrupted) console.error('\nbenchmark interrupted; results of the completed runs, if any, were kept');
-  else console.error(`\nbenchmark failed: ${err instanceof Error ? err.message : err}`);
-  process.exitCode = 1;
-}
+await runMain(main);

@@ -3,6 +3,7 @@ import type { Verdict } from './models/Submission.js';
 import { compileCode, RunSandbox } from './sandbox.js';
 import { getTestFile } from './testcases.js';
 import { compareOutput } from './compare.js';
+import { timeStep } from './timings.js';
 
 export interface JudgeResult {
   verdict: Verdict;
@@ -34,10 +35,12 @@ export async function judge(
   try {
     for (let i = 0; i < problem.testcases.length; i++) {
       const testcase = problem.testcases[i];
-      const [input, expectedOutput] = await Promise.all([
-        loadTestFile(problem.slug, `${testcase.key}.in`, testcase.inputKey),
-        loadTestFile(problem.slug, `${testcase.key}.out`, testcase.outputKey),
-      ]);
+      const [input, expectedOutput] = await timeStep('testFiles', () =>
+        Promise.all([
+          loadTestFile(problem.slug, `${testcase.key}.in`, testcase.inputKey),
+          loadTestFile(problem.slug, `${testcase.key}.out`, testcase.outputKey),
+        ]),
+      );
 
       const result = await sandbox.run(input);
       if (result.execTimeMs !== undefined) {

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { BoundedOutput, readAtMost, truncateUtf8 } from './boundedOutput.js';
 import { positiveIntEnv } from './env.js';
+import { timeStep } from './timings.js';
 import {
   WRAPPER_SCRIPT,
   classifyRun,
@@ -230,24 +231,28 @@ function createSandboxContainer(memoryLimitMb: number, keepAlive: number) {
 }
 
 export async function compileCode(code: string): Promise<CompileResult> {
-  const container = await createSandboxContainer(COMPILE_MEMORY_MB, COMPILE_KEEP_ALIVE_SECONDS);
+  const container = await timeStep('compileCreate', () =>
+    createSandboxContainer(COMPILE_MEMORY_MB, COMPILE_KEEP_ALIVE_SECONDS),
+  );
 
   try {
-    await container.start();
+    await timeStep('compileStart', () => container.start());
 
     const tarBuffer = await buildTar([{ name: 'main.cpp', content: code }]);
-    await container.putArchive(tarBuffer, { path: '/tmp' });
+    await timeStep('copySource', () => container.putArchive(tarBuffer, { path: '/tmp' }));
 
-    const compile = await execBounded(
-      container,
-      ['sh', '-c', `ulimit -f ${COMPILE_FILE_BLOCKS} && g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
-      {
-        timeoutMs: COMPILE_TIMEOUT_MS,
-        maxStdoutBytes: MAX_COMPILE_ERROR_BYTES,
-        maxStderrBytes: MAX_COMPILE_ERROR_BYTES,
-        // Noisy warnings must not fail a compile that would otherwise succeed.
-        onStdoutOverflow: 'truncate',
-      },
+    const compile = await timeStep('compile', () =>
+      execBounded(
+        container,
+        ['sh', '-c', `ulimit -f ${COMPILE_FILE_BLOCKS} && g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
+        {
+          timeoutMs: COMPILE_TIMEOUT_MS,
+          maxStdoutBytes: MAX_COMPILE_ERROR_BYTES,
+          maxStderrBytes: MAX_COMPILE_ERROR_BYTES,
+          // Noisy warnings must not fail a compile that would otherwise succeed.
+          onStdoutOverflow: 'truncate',
+        },
+      ),
     );
     if (compile.kind !== 'exited') {
       // Explicit duration so this reads distinctly from a real compiler error — a bare
@@ -259,14 +264,16 @@ export async function compileCode(code: string): Promise<CompileResult> {
       return { ok: false, compileError: truncateUtf8(compile.stderr || compile.stdout, MAX_COMPILE_ERROR_BYTES) };
     }
 
-    const archiveStream = await container.getArchive({ path: '/tmp/a.out' });
-    // Enforced again here: this is what actually bounds worker memory, whatever happened inside
-    // the container.
-    const binaryTar = await readAtMost(archiveStream as Readable, MAX_BINARY_BYTES + TAR_OVERHEAD_BYTES);
+    const binaryTar = await timeStep('copyBinaryOut', async () => {
+      const archiveStream = await container.getArchive({ path: '/tmp/a.out' });
+      // Enforced again here: this is what actually bounds worker memory, whatever happened inside
+      // the container.
+      return readAtMost(archiveStream as Readable, MAX_BINARY_BYTES + TAR_OVERHEAD_BYTES);
+    });
     if (!binaryTar) return { ok: false, compileError: BINARY_TOO_LARGE };
     return { ok: true, binaryTar };
   } finally {
-    await container.remove({ force: true }).catch(() => {});
+    await timeStep('compileCleanup', () => container.remove({ force: true })).catch(() => {});
   }
 }
 
@@ -292,22 +299,25 @@ export class RunSandbox {
     let reusable = false;
     try {
       const container = this.container ?? (await this.createContainer());
-      await container.putArchive(await buildTar([{ name: 'input.txt', content: input }]), { path: '/tmp' });
+      const inputTar = await buildTar([{ name: 'input.txt', content: input }]);
+      await timeStep('copyInput', () => container.putArchive(inputTar, { path: '/tmp' }));
 
       const { timeLimitMs } = this.limits;
       let phase = 'launching' as RunPhase;
-      const run = await execBounded(container, ['bash', '-c', WRAPPER_SCRIPT], {
-        timeoutMs: DOCKER_STALL_TIMEOUT_MS,
-        onStderr: (stderr) => {
-          const previous = phase;
-          phase = runPhase(stderr);
-          if (phase === previous) return undefined;
-          return phase === 'program' ? timeLimitMs + RUN_KILL_GRACE_MS : DOCKER_STALL_TIMEOUT_MS;
-        },
-        maxStdoutBytes: MAX_STDOUT_BYTES,
-        maxStderrBytes: MAX_WRAPPER_REPORT_BYTES,
-        onStdoutOverflow: 'kill',
-      });
+      const run = await timeStep('exec', () =>
+        execBounded(container, ['bash', '-c', WRAPPER_SCRIPT], {
+          timeoutMs: DOCKER_STALL_TIMEOUT_MS,
+          onStderr: (stderr) => {
+            const previous = phase;
+            phase = runPhase(stderr);
+            if (phase === previous) return undefined;
+            return phase === 'program' ? timeLimitMs + RUN_KILL_GRACE_MS : DOCKER_STALL_TIMEOUT_MS;
+          },
+          maxStdoutBytes: MAX_STDOUT_BYTES,
+          maxStderrBytes: MAX_WRAPPER_REPORT_BYTES,
+          onStdoutOverflow: 'kill',
+        }),
+      );
       if (run.kind === 'overflow') {
         return { kind: 'output-limit', stdout: run.stdout };
       }
@@ -321,7 +331,9 @@ export class RunSandbox {
 
       const report = parseWrapperReport(run.stderr);
       const oomKilled =
-        report && report.oomKills >= 0 ? report.oomKills > 0 : (await container.inspect()).State.OOMKilled;
+        report && report.oomKills >= 0
+          ? report.oomKills > 0
+          : (await timeStep('inspect', () => container.inspect())).State.OOMKilled;
       const result = classifyRun({
         report,
         wrapperExitCode: run.exitCode,
@@ -340,19 +352,18 @@ export class RunSandbox {
   async close(): Promise<void> {
     const container = this.container;
     this.container = undefined;
-    await container?.remove({ force: true }).catch(() => {});
+    if (container) await timeStep('runCleanup', () => container.remove({ force: true })).catch(() => {});
   }
 
   private async createContainer(): Promise<Docker.Container> {
     const { memoryLimitMb, timeLimitMs } = this.limits;
-    const container = await createSandboxContainer(
-      memoryLimitMb,
-      keepAliveSeconds(this.testCount, timeLimitMs, RUN_KILL_GRACE_MS),
+    const container = await timeStep('runCreate', () =>
+      createSandboxContainer(memoryLimitMb, keepAliveSeconds(this.testCount, timeLimitMs, RUN_KILL_GRACE_MS)),
     );
     // Recorded before start() so run()'s cleanup removes it even if starting or copying fails.
     this.container = container;
-    await container.start();
-    await container.putArchive(this.binaryTar, { path: '/tmp' });
+    await timeStep('runStart', () => container.start());
+    await timeStep('copyBinaryIn', () => container.putArchive(this.binaryTar, { path: '/tmp' }));
     return container;
   }
 }

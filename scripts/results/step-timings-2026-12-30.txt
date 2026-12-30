@@ -1,0 +1,30 @@
+Median time per step of correct submissions, judged one at a time
+A: old worker 27f746148f9d34a93b84eae762f8e1ccbf884af9 (10 submissions, 10.0-29.2 s)
+B: this worker 21129b432ae048a32d5186730cfdeca1f1cd1757 + uncommitted changes (9 submissions, 5.2-30.7 s)
+Host memory free at the start of each block: A 56 MB, B 128 MB, B 48 MB, A 164 MB
+Wrong verdicts, left out of the medians: B two-sum CE after 36.2 s
+
+step                        A calls   A ms  A ms/call  B calls   B ms  B ms/call  B - A ms
+queue wait                        1     12         12        1     14         14         3
+MongoDB                           4    173         15        4    184         19        12
+test-file fetch                   6    704         90        6    522         26      -182
+compile container: create         1    188        188        1    287        287       100
+compile container: start          1    463        463        1    651        651       187
+copy source in                    1     23         23        1     25         25         2
+compile (g++)                     1   2374       2374        1   3394       3394      1021
+copy binary out                   1     53         53        1    110        110        57
+compile container: remove         1    524        524        1    791        791       267
+run container: create             6   1811        207        1    353        353     -1459
+run container: start              6   3832        516        1    945        945     -2888
+copy binary in                    6    202         30        1     46         46      -156
+test: copy input                  6    115         19        6    250         24       135
+test: exec                        6   1522        255        6   1606        217        83
+test: inspect                     6     95         15        0      0          -       -95
+run container: remove             6   2228        340        1    591        591     -1637
+Redis publish and metrics         2     22         11        2     17         10        -5
+contest scoring                   1      0          0        1      0          0        -0
+other (not timed)                 1     67         67        1     83         83        16
+TOTAL (without queue wait)        1  17210      17210        1  10838      10838     -6372
+
+"ms" adds up all calls of a step in one submission; each cell is its own median, so columns
+do not add up exactly.

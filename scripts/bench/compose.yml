@@ -1,5 +1,5 @@
-# Isolated stack for scripts/local-benchmark.ts, which supplies every BENCH_* variable. Not meant
-# to be started by hand. Memory limits match docker-compose.prod.yml. Ports are published on the
+# Isolated stack for local-benchmark.ts and step-timings.ts, which supply every BENCH_* variable. Not
+# meant to be started by hand. Memory limits match docker-compose.prod.yml. Ports are published on the
 # loopback interface only, and data volumes belong to this project alone.
 name: codearena-bench
 
@@ -7,7 +7,7 @@ services:
   mongo:
     image: mongo:7
     mem_limit: 512m
-    # No published port: nothing on the host needs it.
+    ports: ['127.0.0.1:${BENCH_MONGO_PORT}:27017']
     volumes:
       - mongo-data:/data/db
       - mongo-config:/data/configdb

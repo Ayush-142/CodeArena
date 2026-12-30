@@ -6,6 +6,7 @@ import { redisClient } from './redis.js';
 import { scoreContestSubmission } from './scoring.js';
 import { recordVerdict, recordJudgeLatency } from './metrics.js';
 import { logger } from './logger.js';
+import { recordSteps, timeStep } from './timings.js';
 
 export interface SubmissionJobData {
   submissionId: string;
@@ -14,14 +15,22 @@ export interface SubmissionJobData {
 // Must be safe to run more than once for the same submission: BullMQ retries it when it throws
 // (attempts: 3, api/src/queue.ts), re-delivers it when a worker dies mid-job, and the recovery
 // script can enqueue a duplicate.
-export async function processSubmissionJob(
+export function processSubmissionJob(
   job: Pick<Job<SubmissionJobData>, 'data' | 'timestamp'>,
 ): Promise<{ verdict: string }> {
+  const queueWaitMs = Date.now() - job.timestamp; // on a retry, includes the earlier attempts
+  return recordSteps(
+    () => judgeSubmission(job),
+    (timings) => logger.info({ submissionId: job.data.submissionId, queueWaitMs, ...timings }, 'submission timings'),
+  );
+}
+
+async function judgeSubmission(job: Pick<Job<SubmissionJobData>, 'data' | 'timestamp'>): Promise<{ verdict: string }> {
   // Bound once per job — every log line below carries submissionId, the correlation id
   // threaded across api/worker/socket logs for this submission (ARCHITECTURE.md §13).
   const log = logger.child({ submissionId: job.data.submissionId });
 
-  const submission = await Submission.findById(job.data.submissionId);
+  const submission = await timeStep('mongo', async () => Submission.findById(job.data.submissionId));
   if (!submission) {
     throw new Error(`submission ${job.data.submissionId} not found`);
   }
@@ -31,9 +40,9 @@ export async function processSubmissionJob(
   // verdict is final and only the steps after it are repeated.
   if (submission.status === 'queued' || submission.status === 'running') {
     submission.status = 'running';
-    await submission.save();
+    await timeStep('mongo', () => submission.save());
 
-    const problem = await Problem.findById(submission.problemId);
+    const problem = await timeStep('mongo', async () => Problem.findById(submission.problemId));
     if (!problem) {
       throw new Error(`problem ${submission.problemId} not found`);
     }
@@ -45,25 +54,29 @@ export async function processSubmissionJob(
     submission.execTimeMs = result.execTimeMs;
     submission.output = result.output;
     submission.compileError = result.compileError;
-    await submission.save();
+    await timeStep('mongo', () => submission.save());
   }
   const verdict = submission.status;
 
-  await redisClient.publish(
-    'ch:verdicts',
-    JSON.stringify({
-      submissionId: job.data.submissionId,
-      userId: submission.userId.toString(),
-      verdict,
-    }),
+  await timeStep('redis', () =>
+    redisClient.publish(
+      'ch:verdicts',
+      JSON.stringify({
+        submissionId: job.data.submissionId,
+        userId: submission.userId.toString(),
+        verdict,
+      }),
+    ),
   );
 
   log.info({ verdict, execTimeMs: submission.execTimeMs }, 'verdict recorded');
 
   // Metrics must never fail the judge job — same posture as contest scoring below.
   try {
-    await recordVerdict(verdict);
-    await recordJudgeLatency(job.timestamp);
+    await timeStep('redis', async () => {
+      await recordVerdict(verdict);
+      await recordJudgeLatency(job.timestamp);
+    });
   } catch (err) {
     log.error({ err }, 'metrics recording failed');
   }
@@ -73,7 +86,7 @@ export async function processSubmissionJob(
   // (contestScored, scoring.ts), so a repeat of this job can't score it twice. Any missed
   // increment self-heals at the next leaderboard rebuild/finalization.
   try {
-    await scoreContestSubmission(submission);
+    await timeStep('scoring', () => scoreContestSubmission(submission));
   } catch (err) {
     log.error({ err }, 'contest scoring failed');
   }
