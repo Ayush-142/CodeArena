@@ -72,10 +72,11 @@ nothing's judging yet (ARCHITECTURE.md §11). Bring Redis back:
 
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production start redis
-docker compose -f docker-compose.prod.yml --env-file .env.production exec api node api/dist/scripts/recover-stalled-submissions.js
 ```
 
-Refresh — the stuck submission finishes judging normally. This is the one chapter worth stating
+Within about two minutes the stuck submission is judged, with no command: the API looks for lost
+submissions once a minute. To not wait, run
+`docker compose -f docker-compose.prod.yml --env-file .env.production exec api node api/dist/scripts/recover-stalled-submissions.js`. This is the one chapter worth stating
 plainly what it *used* to do: this exact path used to hang the request for minutes instead of
 degrading (both Redis clients the API uses now fail fast when disconnected rather than buffer
 and wait) — a real bug found and fixed while preparing this demo, not a hypothetical.

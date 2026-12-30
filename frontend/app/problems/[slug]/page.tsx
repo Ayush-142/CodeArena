@@ -18,7 +18,7 @@ import { useRunOnSamples } from '@/lib/useRunOnSamples';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { ErrorState } from '@/components/ui/ErrorState';
 
-const TERMINAL_STATUSES: SubmissionStatus[] = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE'];
+const TERMINAL_STATUSES: SubmissionStatus[] = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'];
 // Mirrors api/src/routes/hints.ts ELIGIBLE_VERDICTS exactly — hints unlock only for
 // these; CE is a different failure class (nothing ran) and stays out of scope.
 const HINT_ELIGIBLE_STATUSES: SubmissionStatus[] = ['WA', 'TLE', 'RE', 'MLE'];

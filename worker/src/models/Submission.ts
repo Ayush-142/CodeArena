@@ -1,6 +1,7 @@
 import { Schema, model, InferSchemaType } from 'mongoose';
 
-export const VERDICTS = ['queued', 'running', 'AC', 'WA', 'TLE', 'MLE', 'RE', 'CE'] as const;
+// JE: the judge failed again and again (worker/src/submissionJob.ts). Not the user's fault, so it never counts.
+export const VERDICTS = ['queued', 'running', 'AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'] as const;
 export type Verdict = (typeof VERDICTS)[number];
 
 const submissionSchema = new Schema(
@@ -10,6 +11,8 @@ const submissionSchema = new Schema(
     code: { type: String, required: true },
     language: { type: String, required: true, enum: ['cpp'] },
     status: { type: String, required: true, enum: VERDICTS, default: 'queued' },
+    // How often judging gave up on it, after all retries of a job. At 3 it gets JE.
+    failedRounds: { type: Number, default: 0 },
     failedTestIndex: { type: Number },
     execTimeMs: { type: Number },
     output: { type: String },

@@ -125,6 +125,12 @@ for the full reasoning and the alternative that was rejected.
   never creates a `Submission` document, so it is *incapable* of scoring a contest or unlocking
   hints — not prevented by a check, prevented by having nothing to check.
 
+- **A submission can't get lost** (§5, §11) — MongoDB decides what must be judged. Once a minute, one
+  API instance queues every submission that has no verdict and no job again, for example after a Redis
+  outage. The job's ID is the submission's, so none is queued twice. If judging fails for good in three
+  rounds, or keeps crashing the worker, the submission gets `JE` ("Judge error, not your fault"), which
+  never counts in a contest.
+
 ## Scaling & performance
 
 Workers and API instances can be added without code changes, because everything they share is in
@@ -288,7 +294,7 @@ npm run verify:sandbox --workspace worker
 ```
 
 After changing contest scoring, the queue or sockets, check them with two workers and two API
-instances (manual, not part of CI; takes about two minutes). It starts its own MongoDB and Redis on ports
+instances (manual, not part of CI; takes about four minutes). It starts its own MongoDB and Redis on ports
 13001 to 13004 and 13011, needs the judge image, and removes everything afterwards:
 
 ```bash

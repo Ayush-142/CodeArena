@@ -54,8 +54,9 @@ describe('scoreContestSubmission', () => {
     expect(mocks.unlockBoard).toHaveBeenCalledTimes(1);
   });
 
-  it('does nothing for CE or a practice submission', async () => {
+  it('does nothing for CE, JE or a practice submission', async () => {
     await scoreContestSubmission(submission('CE'));
+    await scoreContestSubmission(submission('JE'));
     await scoreContestSubmission({ status: 'AC' } as never);
     expect(mocks.tryLockBoard).not.toHaveBeenCalled();
   });

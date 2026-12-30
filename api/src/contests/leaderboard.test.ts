@@ -46,6 +46,17 @@ describe('scoreGroup', () => {
     expect(result).toEqual({ solved: true, solveMinutes: 4, wrongAttempts: 0 });
   });
 
+  it('JE is not a wrong attempt, and does not hide a later AC', () => {
+    const entries = [
+      { status: 'JE', createdAt: at(1) },
+      { status: 'WA', createdAt: at(2) },
+      { status: 'JE', createdAt: at(3) },
+      { status: 'AC', createdAt: at(4) },
+    ];
+    expect(scoreGroup(entries, startAt)).toEqual({ solved: true, solveMinutes: 4, wrongAttempts: 1 });
+    expect(scoreGroup([{ status: 'JE', createdAt: at(1) }], startAt)).toEqual({ solved: false, wrongAttempts: 0 });
+  });
+
   it('queued/running entries are silently skipped, not counted as wrong', () => {
     const entries = [
       { status: 'queued', createdAt: at(1) },
@@ -111,6 +122,7 @@ describe('scoreUser', () => {
   it('keeps a user with only wrong attempts, and leaves out one with nothing that counts', () => {
     expect(scoreUser([sub('a', 'WA', 5)], startAt)).toMatchObject({ solvedCount: 0, penaltyMinutes: 0 });
     expect(scoreUser([sub('a', 'CE', 5), sub('b', 'queued', 6), sub('b', 'running', 7)], startAt)).toBeNull();
+    expect(scoreUser([sub('a', 'JE', 5), sub('b', 'JE', 6), sub('b', 'CE', 7)], startAt)).toBeNull();
     expect(scoreUser([], startAt)).toBeNull();
   });
 });

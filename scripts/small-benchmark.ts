@@ -388,7 +388,7 @@ async function main(): Promise<void> {
           });
           ids.push(submission.id);
         }
-        await queues.submissionsQueue.addBulk(ids.map((id) => ({ name: 'judge', data: { submissionId: id }, opts: { jobId: id } })));
+        await queues.submissionsQueue.addBulk(ids.map((id) => ({ name: 'judge', data: { submissionId: id }, opts: { jobId: id, removeOnComplete: false, removeOnFail: false } }))); // finished jobs are counted and read below
         configureStack(API_PORT, REDIS_PORT, setup.image, setup.concurrency);
         await compose('up', '-d', '--no-deps', '--force-recreate', 'worker');
         const worker = (await compose('ps', '-q', 'worker')).trim();

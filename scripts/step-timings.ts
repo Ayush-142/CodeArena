@@ -165,7 +165,7 @@ async function main(): Promise<void> {
         language: 'cpp',
         idempotencyKey: randomUUID(), // unique per user, as from the submit route
       });
-      const job = await queue.submissionsQueue.add('judge', { submissionId: submission.id });
+      const job = await queue.submissionsQueue.add('judge', { submissionId: submission.id }, { removeOnComplete: false, removeOnFail: false }); // its state is read below
       for (const deadline = Date.now() + JOB_TIMEOUT_MS; !['completed', 'failed'].includes(await job.getState()); await sleep(100)) {
         if (Date.now() > deadline) throw new Error(`${slug} took longer than ${JOB_TIMEOUT_MS / 1000}s`);
       }

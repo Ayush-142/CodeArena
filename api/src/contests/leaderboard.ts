@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 // penalties stay under MULTIPLIER minutes.
 export const MULTIPLIER = 1e7;
 
-// ICPC convention. CE is deliberately not a wrong attempt.
+// ICPC convention. CE is deliberately not a wrong attempt, and JE is the judge's failure, not the user's.
 const SCORED_WRONG_STATUSES = new Set(['WA', 'TLE', 'MLE', 'RE']);
 const WRONG_ATTEMPT_PENALTY_MINUTES = 20;
 
@@ -69,7 +69,7 @@ export function scoreGroup(
 
 /**
  * One user's result from all their submissions in the contest, given in any order. Null if none of
- * them counts yet (only CE, or not judged): such a user isn't on the board at all, live or final.
+ * them counts yet (only CE or JE, or not judged): such a user isn't on the board at all, live or final.
  * Problems without a counting attempt have no cell.
  */
 export function scoreUser(submissions: ScoredSubmission[], startAt: Date): UserStanding | null {

@@ -6,7 +6,7 @@ import { LeaderboardCell } from '@/components/LeaderboardCell';
 import { MonacoEditorPanel } from '@/components/MonacoEditorPanel';
 import type { SubmissionStatus, LeaderboardCell as LeaderboardCellData } from '@/lib/types';
 
-const ALL_STATUSES: SubmissionStatus[] = ['queued', 'running', 'AC', 'WA', 'TLE', 'MLE', 'RE', 'CE'];
+const ALL_STATUSES: SubmissionStatus[] = ['queued', 'running', 'AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'];
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (

@@ -2,8 +2,9 @@
 // events. Uses real MongoDB and Redis containers (the isolated stack of scripts/bench), and runs two
 // real API and two real worker processes from source. Not part of CI, which has no infrastructure.
 //
-//   npm run verify:scaling                         everything, about two minutes
-//   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, pageCache, fanout, sockets, edits, realJudge
+//   npm run verify:scaling                         everything, about four minutes
+//   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, pageCache, fanout, sockets, edits, reconciler,
+//                                                  realJudge
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
 //
 // Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge, which needs
@@ -92,11 +93,21 @@ async function stopAll(children: Iterable<ChildProcess>): Promise<void> {
   }));
 }
 
-async function startWorkers(fakeJudge: boolean): Promise<ChildProcess[]> {
+async function startApis(env: NodeJS.ProcessEnv = {}): Promise<ChildProcess[]> {
+  // Reconciling is off unless a check is about it: it would add to the counted queries.
+  const apis = API_PORTS.map((port, i) => start(`api${i + 1}`, 'api/src/index.ts', {
+    PORT: String(port), MONGO_URI: `${MONGO_URI}?appName=api${i + 1}`, RECONCILE_INTERVAL_MS: '3600000', ...env,
+  }));
+  await Promise.all(API_PORTS.map((port) => until(`the API on port ${port}`, () =>
+    fetch(`http://127.0.0.1:${port}/health`).then((res) => res.ok, () => false), 20_000)));
+  return apis;
+}
+
+async function startWorkers(fakeJudge: boolean, env: NodeJS.ProcessEnv = {}): Promise<ChildProcess[]> {
   const preload = fakeJudge ? [pathToFileURL(join(ROOT, 'scripts/bench/fake-judge-loader.mjs')).href] : [];
   const names = [1, 2].map((n) => `worker${n}${fakeJudge ? '' : '-real'}`);
   const workers = names.map((name) =>
-    start(name, 'worker/src/index.ts', { JUDGE_CONCURRENCY: fakeJudge ? '4' : '1' }, preload));
+    start(name, 'worker/src/index.ts', { JUDGE_CONCURRENCY: fakeJudge ? '4' : '1', ...env }, preload));
   await until('the workers to start', async () =>
     names.every((name) => readLog(name).includes('Worker ready')));
   return workers;
@@ -145,9 +156,25 @@ async function submit(contest: TestContest, attempts: Attempt[], copies = 1): Pr
   );
   const ids = docs.map((doc) => doc.id as string);
   await queue.submissionsQueue.addBulk(
-    Array.from({ length: copies }, () => ids.map((submissionId) => ({ name: 'judge', data: { submissionId } }))).flat(),
+    // BullMQ drops a second job with the same ID, and the copies are there to be judged too.
+    Array.from({ length: copies }, (_, n) => ids.map((submissionId) => ({
+      name: 'judge', data: { submissionId }, opts: { jobId: n ? `${submissionId}-copy${n}` : submissionId },
+    }))).flat(),
   );
   return ids;
+}
+
+const sum = (values: Iterable<number>) => [...values].reduce((total, n) => total + n, 0);
+
+/** How many jobs, or attempts at one, the workers have run to their end for each of these submissions. */
+function jobRuns(ids: string[], message = 'submission timings'): Map<string, number> {
+  const runs = new Map(ids.map((id) => [id, 0]));
+  for (const line of ['worker1', 'worker2'].flatMap((name) => readLog(name).split('\n'))) {
+    if (!line.includes(message)) continue;
+    const { submissionId } = JSON.parse(line) as { submissionId: string };
+    if (runs.has(submissionId)) runs.set(submissionId, runs.get(submissionId)! + 1);
+  }
+  return runs;
 }
 
 /** Waits until no job is left, so that scoring, which follows the verdict, has finished too. */
@@ -155,7 +182,7 @@ const allJudged = () =>
   until('all jobs to finish', async () => {
     const counts = await queue.submissionsQueue.getJobCounts('waiting', 'active', 'delayed', 'prioritized');
     return Object.values(counts).every((n) => n === 0);
-  });
+  }).then(() => sleep(100)); // for the last log lines to arrive
 
 interface Row { userId: string; rank: number; solvedCount: number; penaltyMinutes: number }
 
@@ -242,6 +269,7 @@ async function scoring(): Promise<void> {
   const pick = <T,>(items: T[]) => items[Math.floor(Math.random() * items.length)];
   let mismatches = 0;
   let noSolves = 0;
+  const submitted: string[] = [];
   let detail: unknown;
   const ROUNDS = 8;
   for (let round = 0; round < ROUNDS; round++) {
@@ -254,7 +282,7 @@ async function scoring(): Promise<void> {
     }));
     attempts.push({ userId: users[0], problem: 0, minute: 3, verdict: 'WA' }); // on the board with no solves
     attempts.push({ userId: users[1], problem: 0, minute: 3, verdict: 'CE' }); // not on it at all
-    await submit(contest, attempts, 2); // every job twice
+    submitted.push(...await submit(contest, attempts, 2)); // every job twice
     await allJudged();
     const live = (await standings(contest.id)).rows;
     await forgetBoard(contest.id);
@@ -271,6 +299,8 @@ async function scoring(): Promise<void> {
   check(`random verdict order, every job twice, ${ROUNDS} contests: live = rebuilt = final`, mismatches === 0, {
     mismatches, usersWithNoSolves: noSolves, detail,
   });
+  const runs = jobRuns(submitted);
+  check('both jobs of every submission really ran', submitted.every((id) => runs.get(id) === 2), { submissions: submitted.length, jobs: sum(runs.values()) });
 
   // A verdict that arrives when the contest is already final (its job was stuck past the grace period).
   const contest = await createContest(1);
@@ -616,17 +646,13 @@ async function edits(): Promise<void> {
     isDeepStrictEqual(begin, [409, penalty(10), 200, penalty(20)]), begin);
 
   await postpone();
-  const { logger } = await import('../api/src/logger.js');
-  logger.level = 'silent'; // this script's own client reports every failed reconnect
   const readyBefore = [await isReady(byEnd), await isReady(byStart)];
   // Saves its data first, so that the old boards come back with it, as they do after a network
   // outage. Coming back empty would hide a missing invalidation.
-  await compose('exec', '-T', 'redis', 'redis-cli', 'SHUTDOWN', 'SAVE').catch(() => {}); // it closes the connection
-  await until('Redis to be down', async () => !redis.isReady && !(await compose('ps', '-q', '--status', 'running', 'redis')).trim());
+  await stopRedis(true);
   const whileDown = [await edit(byEnd, { endAt: 140 }), await edit(byStart, { startAt: -20 })];
-  await compose('up', '-d', '--wait', 'redis');
-  await until('everything to reconnect', async () => redis.isReady && (await show(byEnd).catch(() => '')));
-  logger.level = 'error';
+  await startRedis();
+  await until('the APIs to reconnect', () => show(byEnd).catch(() => ''));
   const stale = [await show(byEnd), await show(byStart)];
   const resent = [await edit(byEnd, { endAt: 140 }), await edit(byStart, { startAt: -20 })];
   const correct = [await show(byEnd), await show(byStart)];
@@ -634,6 +660,150 @@ async function edits(): Promise<void> {
     readyBefore.every(Boolean) && isDeepStrictEqual(whileDown, [500, 500]) && isDeepStrictEqual(stale, [both, penalty(20)]), { whileDown, stale });
   check('the same edits sent again after Redis returns: both boards are correct',
     isDeepStrictEqual(resent, [200, 200]) && isDeepStrictEqual(correct, [onlyEarly, penalty(30)]), { resent, correct });
+}
+
+/** Stops Redis. With `keepData` its data comes back when it starts again, as after a network outage. */
+async function stopRedis(keepData: boolean): Promise<void> {
+  const { logger } = await import('../api/src/logger.js');
+  logger.level = 'silent'; // this script's own client reports every failed reconnect
+  await compose('exec', '-T', 'redis', 'redis-cli', 'SHUTDOWN', keepData ? 'SAVE' : 'NOSAVE').catch(() => {}); // it closes the connection
+  await until('Redis to be down', async () => !redis.isReady && !(await compose('ps', '-q', '--status', 'running', 'redis')).trim());
+}
+
+async function startRedis(): Promise<void> {
+  await compose('up', '-d', '--wait', 'redis');
+  await until('this script to reconnect', async () => redis.isReady);
+  const { logger } = await import('../api/src/logger.js');
+  logger.level = 'error';
+}
+
+const RECONCILE_MS = 2_000; // interval and minimum age; a minute in production
+
+/** Submissions whose job is lost or keeps failing. The two APIs reconcile every RECONCILE_MS here. */
+async function reconciler(): Promise<void> {
+  const { requeueLostSubmissions } = await import('../api/src/reconciler.js');
+  const statusOf = async (ids: string[]) => {
+    const docs = await Submission.find({ _id: { $in: ids } }).select('status failedRounds').lean();
+    return docs.map((doc) => `${doc.status}${doc.failedRounds || ''}`);
+  };
+  const count = (values: string[]) => Object.fromEntries([...new Set(values)].map((v) => [v, values.filter((x) => x === v).length]));
+  /** Only in MongoDB, as when Redis was down. Dated back, so that it counts as lost at once. */
+  const insertLost = async (contest: TestContest, users: string[], verdict: string, minute = 5) => {
+    const docs = await Submission.insertMany(users.map((userId) => ({
+      userId, problemId: contest.problems[0], contestId: contest.id, code: JSON.stringify({ verdict }), language: 'cpp',
+      idempotencyKey: randomUUID(), createdAt: new Date(contest.startAt + minute * MINUTE), updatedAt: new Date(contest.startAt),
+    })));
+    return docs.map((doc) => doc.id as string);
+  };
+  let workers = await startWorkers(true, { SLOW_FAILURES: '1' });
+
+  // Waiting for longer than RECONCILE_MS, so every pass finds most of these unjudged.
+  const queued = await createContest(1);
+  const ids = await submit(queued, (await createUsers(150)).map((userId) => ({ userId, problem: 0, minute: 1, verdict: 'AC', delayMs: 300 })));
+  const queuedAt = Date.now();
+  await allJudged();
+  const runs = jobRuns(ids);
+  check('long queue: no submission gets a second job', Date.now() - queuedAt > 2 * RECONCILE_MS && ids.every((id) => runs.get(id) === 1), {
+    submissions: ids.length, jobs: sum(runs.values()), seconds: (Date.now() - queuedAt) / 1000,
+  });
+
+  // While this script holds the lock, neither API may work.
+  const locked = await createContest(1);
+  await redis.set('reconciler:lock', 'verify-scaling', { PX: 60_000 });
+  const [lost] = await insertLost(locked, await createUsers(1), 'AC');
+  await sleep(3 * RECONCILE_MS);
+  const [whileLocked] = await statusOf([lost]);
+  await redis.del('reconciler:lock');
+  await until('the lost submission to be judged', async () => (await statusOf([lost]))[0] === 'AC');
+  await allJudged(); // the verdict is saved before the job ends
+  check('only the holder of the lock reconciles: nothing happens while it is taken, then an API does it', whileLocked === 'queued' && jobRuns([lost]).get(lost) === 1, { whileLocked });
+
+  // Every job fails at its first attempt, and this script reconciles without a pause, a lock or a
+  // minimum age. So it keeps meeting submissions whose job is gone, but whose failure isn't counted yet.
+  const failing = await createContest(1);
+  const failingUsers = await createUsers(200);
+  const announced = new Set<string>();
+  const listener = redis.duplicate();
+  await listener.connect();
+  await listener.subscribe('ch:verdicts', (message) => {
+    const { submissionId, verdict } = JSON.parse(message) as { submissionId: string; verdict: string };
+    if (verdict === 'JE') announced.add(submissionId);
+  });
+  const options = (queue.submissionsQueue as unknown as { jobsOpts: { attempts: number } }).jobsOpts;
+  options.attempts = 1; // without the backoff between attempts, which would make this take minutes
+  const failed = await insertLost(failing, failingUsers, 'THROW');
+  let overlaps = 0;
+  await until('every submission to get JE', async () => {
+    // 'running' without a job: BullMQ has given up, requeueAfterFinalFailure hasn't finished.
+    overlaps += (await requeueLostSubmissions(0)).filter(({ status }) => status === 'running').length;
+    return (await Submission.countDocuments({ _id: { $in: failed }, status: { $ne: 'JE' } })) === 0;
+  }, 60_000);
+  options.attempts = 3;
+  await allJudged();
+  await sleep(2 * RECONCILE_MS); // time for another round, if there were one
+  const results = count(await statusOf(failed));
+  const judged = jobRuns(failed, 'judge job failed');
+  check('reconciler racing requeueAfterFinalFailure: none lost, each has 3 failed rounds and JE, and is left alone after that',
+    overlaps >= 20 && results.JE3 === failed.length && announced.size === failed.length && failed.every((id) => judged.get(id)! >= 3) && (await queue.submissionsQueue.getJobCountByTypes('waiting', 'active', 'delayed')) === 0,
+    { overlaps, results, announced: announced.size });
+  await listener.quit();
+
+  await submit(failing, [{ userId: failingUsers[0], problem: 0, minute: 10, verdict: 'AC' }]);
+  await allJudged();
+  const live = (await standings(failing.id)).rows;
+  const final = await finalStandings(failing);
+  check('JE: no penalty, not on the standings, and the contest can be finalized', isDeepStrictEqual(live, final) && final.length === 1 &&
+    score(final, failingUsers[0]) === '1 solved, 10 penalty', final);
+  const finished = await queue.submissionsQueue.getJobCountByTypes('completed', 'failed');
+  check('no finished submission job stays in Redis', finished === 0, { finished });
+
+  // Submitted through the API: one is queued and then lost with Redis's data, one can't be queued.
+  const problem = await Problem.create({ slug: randomUUID(), title: 't', statementMd: 's', difficulty: 'easy', timeLimitMs: 1000, memoryLimitMb: 256, isPublished: true });
+  const post = async (userId: string) => {
+    const res = await fetch(`http://127.0.0.1:${API_PORTS[0]}/api/submissions`, {
+      method: 'POST', headers: { cookie: cookieOf(userId), 'content-type': 'application/json' },
+      body: JSON.stringify({ problemSlug: problem.slug, language: 'cpp', code: JSON.stringify({ verdict: 'AC' }) }),
+    });
+    return { status: res.status, id: ((await res.json()) as { id: string }).id };
+  };
+  const [before, during] = await createUsers(2);
+  await stopAll(workers); // so that the first one is still queued when Redis goes down
+  const posted = [await post(before)];
+  const hadJob = Boolean(await queue.submissionsQueue.getJob(posted[0].id));
+  await stopRedis(false);
+  posted.push(await post(during));
+  await startRedis();
+  workers = await startWorkers(true);
+  await until('both submissions to be judged', async () => (await statusOf(posted.map(({ id }) => id))).every((status) => status === 'AC'));
+  await allJudged();
+  check('Redis outage that also loses the queue: both submissions are judged without a manual command',
+    hadJob && posted.every(({ status }) => status === 202) && sum(jobRuns(posted.map(({ id }) => id)).values()) === 2, { hadJob, posted: posted.map(({ status }) => status) });
+  await stopAll(workers);
+
+  // Docker restarts a crashed worker; here this script does. The log is lost each time, so count here.
+  let crashes = 0;
+  let restart = true;
+  const preload = [pathToFileURL(join(ROOT, 'scripts/bench/fake-judge-loader.mjs')).href];
+  const keepRunning = () => {
+    const worker = start('worker-crashing', 'worker/src/index.ts', { JUDGE_CONCURRENCY: '1', FAST_STALL: '1' }, preload);
+    worker.once('exit', (code) => {
+      if (!restart) return;
+      if (code === 1) crashes++;
+      keepRunning();
+    });
+  };
+  const crashing = await createContest(1);
+  const [crasher] = await insertLost(crashing, await createUsers(1), 'CRASH');
+  keepRunning();
+  try {
+    await until('the crashing submission to get JE', async () => (await statusOf([crasher]))[0].startsWith('JE'), 120_000);
+  } finally {
+    restart = false;
+  }
+  const [status] = await statusOf([crasher]);
+  const settled = crashes;
+  await stopAll([...processes].filter((child) => child.spawnargs.some((arg) => arg.endsWith('worker/src/index.ts'))));
+  check('submission that crashes its worker every time ends as JE, not in an endless loop', status === 'JE3' && settled <= 9, { status, crashes: settled });
 }
 
 /** The race again with real compiling and running, on fewer rounds. */
@@ -647,7 +817,7 @@ async function realJudge(): Promise<void> {
       userId, problemId: contest.problems[0], contestId: contest.id, code: real, language: 'cpp',
       idempotencyKey: randomUUID(), createdAt: new Date(contest.startAt + minute * MINUTE),
     })));
-    await queue.submissionsQueue.addBulk(docs.map((doc) => ({ name: 'judge', data: { submissionId: doc.id } })));
+    await queue.submissionsQueue.addBulk(docs.map((doc) => ({ name: 'judge', data: { submissionId: doc.id }, opts: { jobId: doc.id } })));
     await allJudged();
   }
   const { rows } = await standings(contest.id);
@@ -657,7 +827,7 @@ async function realJudge(): Promise<void> {
 
 async function main(): Promise<void> {
   const only = arg('only')?.split(',');
-  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, realJudge };
+  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, reconciler, realJudge };
   const unknown = only?.filter((name) => !(name in groups));
   if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
   const wanted = (name: string) => !only || only.includes(name);
@@ -678,16 +848,17 @@ async function main(): Promise<void> {
 
     // Large enough for the fan-out check; the default of 1 MB would drop the oldest entries.
     await mongoose.connection.db!.createCollection('system.profile', { capped: true, size: 128 * 1024 * 1024 });
-    API_PORTS.forEach((port, i) => start(`api${i + 1}`, 'api/src/index.ts', {
-      PORT: String(port), MONGO_URI: `${MONGO_URI}?appName=api${i + 1}`,
-    }));
-    await Promise.all(API_PORTS.map((port) => until(`the API on port ${port}`, () =>
-      fetch(`http://127.0.0.1:${port}/health`).then((res) => res.ok, () => false), 20_000)));
+    let apis = await startApis();
     const fakeJudged = [races, scoring, flush, lostLock, pageCache, fanout, sockets, edits];
     if (fakeJudged.some((group) => wanted(group.name))) {
       const workers = await startWorkers(true);
       for (const group of fakeJudged) if (wanted(group.name)) await group();
       await stopAll(workers);
+    }
+    if (wanted('reconciler')) {
+      await stopAll(apis);
+      apis = await startApis({ RECONCILE_INTERVAL_MS: String(RECONCILE_MS) });
+      await reconciler();
     }
     if (wanted('realJudge')) {
       const workers = await startWorkers(false);
@@ -697,7 +868,7 @@ async function main(): Promise<void> {
     ok = failures === 0;
     log(ok ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
   } catch (err) {
-    for (const name of ['api1', 'api2', 'worker1', 'worker2', 'worker1-real', 'worker2-real']) {
+    for (const name of ['api1', 'api2', 'worker1', 'worker2', 'worker1-real', 'worker2-real', 'worker-crashing']) {
       const text = readLog(name);
       if (text) log(`--- end of ${name}.log\n${text.slice(-1500)}`);
     }

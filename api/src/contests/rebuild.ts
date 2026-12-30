@@ -152,7 +152,7 @@ async function buildFinalStandingRows(rows: StandingsRow[]): Promise<FinalStandi
 }
 
 // A submission created before endAt whose job was permanently lost (e.g. a Redis
-// flush ate the queue before the recovery scan re-enqueued it, or it re-enqueued to a
+// flush ate the queue before the reconciler re-enqueued it, or it re-enqueued to a
 // since-decommissioned worker) must not block finalization forever. Past this grace
 // window, finalize using whatever's on disk — a still-queued/running submission just
 // doesn't contribute (see scoreGroup above).
