@@ -6,12 +6,15 @@ export type SetupId = 'A' | 'B' | 'C';
 export interface BenchmarkRun {
   round: number;
   setup: SetupId;
-  verdictsPerMin: number;
+  /** null if the run failed before producing a result. */
+  verdictsPerMin: number | null;
   p50Ms: number | null;
   p95Ms: number | null;
   peakQueueDepth: number | null;
   drainSeconds: number | null;
   workerPeakMemoryMb: number | null;
+  /** Lowest free memory seen on the host. Near zero means it was swapping, so timings are noise. */
+  hostMinFreeMemoryMb: number;
   rateLimitHits: number;
   submissions: number;
   wrongVerdicts: number;
@@ -26,7 +29,33 @@ export interface BenchmarkRun {
 // More of the steady window than this without a waiting job means the worker was regularly idle.
 const STARVED_THRESHOLD = 0.05;
 
-export function analyseRun(round: number, setup: SetupId, result: LoadWindowResult, workerPeakMemoryMb: number | null): BenchmarkRun {
+export interface RunMemory {
+  workerPeakMemoryMb: number | null;
+  hostMinFreeMemoryMb: number;
+}
+
+/** A run that crashed. Kept in the report as an invalid run instead of ending the benchmark. */
+export function failedRun(round: number, setup: SetupId, reason: string, memory: RunMemory): BenchmarkRun {
+  return {
+    round,
+    setup,
+    verdictsPerMin: null,
+    p50Ms: null,
+    p95Ms: null,
+    peakQueueDepth: null,
+    drainSeconds: null,
+    ...memory,
+    rateLimitHits: 0,
+    submissions: 0,
+    wrongVerdicts: 0,
+    falseRuntimeErrors: 0,
+    missingResults: 0,
+    starvedShare: null,
+    invalidReasons: [`run failed: ${reason}`],
+  };
+}
+
+export function analyseRun(round: number, setup: SetupId, result: LoadWindowResult, memory: RunMemory): BenchmarkRun {
   const missing = (o: SubmissionOutcome) => o.verdict === null;
   const mismatched = result.outcomes.filter((o) => !missing(o) && o.verdict !== o.kind.toUpperCase());
   const falseRuntimeErrors = mismatched.filter((o) => o.verdict === 'RE').length;
@@ -49,7 +78,7 @@ export function analyseRun(round: number, setup: SetupId, result: LoadWindowResu
     p95Ms: result.judgeP95Ms,
     peakQueueDepth: result.peakQueueDepth,
     drainSeconds: result.drainTimeSeconds,
-    workerPeakMemoryMb,
+    ...memory,
     rateLimitHits: result.rateLimitHits,
     submissions: result.outcomes.length,
     wrongVerdicts,
@@ -88,7 +117,7 @@ function metricCells(m: Pick<BenchmarkRun, 'verdictsPerMin' | 'p50Ms' | 'p95Ms' 
 const METRIC_HEADERS = ['Verdicts/min', 'p50 (s)', 'p95 (s)', 'Peak queue', 'Drain (s)', 'Worker peak (MB)'];
 
 export function runsTable(runs: BenchmarkRun[]): string {
-  const headers = ['Round', 'Setup', ...METRIC_HEADERS, '429s', 'Wrong', 'False RE', 'Missing', 'No job waiting', 'Valid'];
+  const headers = ['Round', 'Setup', ...METRIC_HEADERS, '429s', 'Wrong', 'False RE', 'Missing', 'No job waiting', 'Host min free (MB)', 'Valid'];
   return [
     row(headers),
     row(headers.map(() => '---')),
@@ -102,6 +131,7 @@ export function runsTable(runs: BenchmarkRun[]): string {
         String(r.falseRuntimeErrors),
         String(r.missingResults),
         r.starvedShare === null ? 'n/a' : `${Math.round(r.starvedShare * 100)}%`,
+        num(r.hostMinFreeMemoryMb, 0),
         r.invalidReasons.length === 0 ? 'yes' : `**INVALID**: ${r.invalidReasons.join(', ')}`,
       ]),
     ),
@@ -119,7 +149,7 @@ export function medianTable(runs: BenchmarkRun[], setups: Record<SetupId, string
     const of = (key: 'p50Ms' | 'p95Ms' | 'peakQueueDepth' | 'drainSeconds' | 'workerPeakMemoryMb') => median(valid.map((r) => r[key]));
     const metrics = valid.length
       ? metricCells({
-          verdictsPerMin: median(valid.map((r) => r.verdictsPerMin))!,
+          verdictsPerMin: median(valid.map((r) => r.verdictsPerMin)),
           p50Ms: of('p50Ms'),
           p95Ms: of('p95Ms'),
           peakQueueDepth: of('peakQueueDepth'),

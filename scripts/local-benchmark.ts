@@ -21,7 +21,7 @@
 // published on; anything but a loopback address is refused.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -29,9 +29,11 @@ import { promisify } from 'node:util';
 import {
   analyseRun,
   botsWereTheLimit,
+  failedRun,
   medianTable,
   runsTable,
   type BenchmarkRun,
+  type RunMemory,
   type SetupId,
 } from '../api/src/scripts/benchmarkReport.js';
 import type { LoadWindowResult } from '../api/src/scripts/simulate-contest.js';
@@ -53,6 +55,8 @@ const AUTH_BATCH = 8; // under rl:auth's 10 attempts / 15 min / IP
 const WARMUP_SUBMISSIONS = 3;
 const SUBMIT_INTERVAL_S = 12; // simulate-contest.ts's SUBMIT_RATE_FLOOR_MS
 const HOURLY_SUBMISSION_LIMIT = 30; // api/src/config/rateLimits.ts
+const REGISTRATION_SECONDS = 45; // time for the load tool to start and register the bots
+const LOW_MEMORY_GB = 2;
 const ROUND_ORDERS: SetupId[][] = [
   ['A', 'B', 'C'],
   ['C', 'B', 'A'],
@@ -223,8 +227,10 @@ async function cleanup(): Promise<void> {
 
 // --- The benchmark -----------------------------------------------------------------------------
 
-/** Samples the worker's memory about once a second. `docker stats` excludes reclaimable cache. */
-function watchPeakMemory(containerId: string): { stop: () => number | null } {
+/** Samples memory about once a second. `docker stats` excludes reclaimable cache. */
+function watchMemory(containerId: string): { stop: () => RunMemory } {
+  let minFree = os.freemem();
+  const hostTimer = setInterval(() => (minFree = Math.min(minFree, os.freemem())), 1000);
   const child = spawn('docker', ['stats', '--format', '{{.MemUsage}}', containerId], { stdio: ['ignore', 'pipe', 'ignore'] });
   children.add(child);
   child.on('close', () => children.delete(child));
@@ -237,8 +243,9 @@ function watchPeakMemory(containerId: string): { stop: () => number | null } {
   });
   return {
     stop: () => {
+      clearInterval(hostTimer);
       child.kill();
-      return peak;
+      return { workerPeakMemoryMb: peak, hostMinFreeMemoryMb: minFree / 1048576 };
     },
   };
 }
@@ -297,6 +304,11 @@ async function main(): Promise<void> {
   const others = lines(await capture('docker', ['ps', '--format', '{{.Names}} ({{.Image}})']));
   if (others.length) {
     log(`Other containers are running and may affect the results. They will not be touched:\n  ${others.join('\n  ')}`);
+  }
+
+  const freeGb = os.freemem() / 1024 ** 3;
+  if (freeGb < LOW_MEMORY_GB) {
+    log(`[warn] only ${freeGb.toFixed(1)} GB of memory is free. If this machine starts swapping, the results are noise: close other programs first.`);
   }
 
   const redisPort = Number(baseUrl.port) + 1;
@@ -373,7 +385,9 @@ async function main(): Promise<void> {
     let transcript = '';
     const resultsDir = join(ROOT, 'scripts/results');
     mkdirSync(resultsDir, { recursive: true });
-    const outputBase = arg('out') ?? join(resultsDir, `local-benchmark-${environment.date.slice(0, 10)}${FULL ? '' : '-trial'}`);
+    const name = join(resultsDir, `local-benchmark-${environment.date.slice(0, 10)}${FULL ? '' : '-trial'}`);
+    let outputBase = arg('out') ?? name;
+    for (let n = 2; !arg('out') && existsSync(`${outputBase}.txt`); n++) outputBase = `${name}-${n}`;
 
     const total = ROUNDS * 3;
     log(`\n${total} runs of ${MINUTES} min plus about 1 min of setup and warm-up each, and however long each queue takes to drain`);
@@ -385,32 +399,34 @@ async function main(): Promise<void> {
         const runStart = Date.now();
         log(`\n[${runs.length + 1}/${total}] round ${round}, ${id}: ${setup.label}`);
 
-        // Same starting state every time: no worker, empty Redis, no earlier submissions.
-        await compose('rm', '-sf', 'worker');
-        await resetRedis();
-        await compose('exec', '-T', 'mongo', 'mongosh', '--quiet', 'codearena', '--eval', 'db.submissions.deleteMany({})');
-        configureStack(Number(baseUrl.port), redisPort, setup.image, setup.concurrency);
-        await compose('up', '-d', '--no-deps', '--force-recreate', 'worker');
-        await waitForWorker(baseUrl.origin);
-
-        const slug = `bench-r${round}-${id.toLowerCase()}`;
-        const startAt = Date.now() + 15_000; // registration closes when it starts
-        await api(baseUrl.origin, 'POST', '/api/admin/contests', {
-          cookie: admin.cookie,
-          body: {
-            title: slug,
-            slug,
-            problemIds,
-            startAt: new Date(startAt).toISOString(),
-            endAt: new Date(startAt + 6 * 3_600_000).toISOString(),
-          },
-        });
-
-        const memory = watchPeakMemory(await compose('ps', '-q', 'worker').then((text) => text.trim()));
-        const resultPath = join(workDir, `${slug}.json`);
+        let analysed: BenchmarkRun;
         let output: string;
-        let peakMemory: number | null;
+        let result: LoadWindowResult | undefined;
+        let memory: ReturnType<typeof watchMemory> | undefined;
         try {
+          // Same starting state every time: no worker, empty Redis, no earlier submissions.
+          await compose('rm', '-sf', 'worker');
+          await resetRedis();
+          await compose('exec', '-T', 'mongo', 'mongosh', '--quiet', 'codearena', '--eval', 'db.submissions.deleteMany({})');
+          configureStack(Number(baseUrl.port), redisPort, setup.image, setup.concurrency);
+          await compose('up', '-d', '--no-deps', '--force-recreate', 'worker');
+          await waitForWorker(baseUrl.origin);
+          memory = watchMemory((await compose('ps', '-q', 'worker')).trim());
+
+          const slug = `bench-r${round}-${id.toLowerCase()}`;
+          const startAt = Date.now() + REGISTRATION_SECONDS * 1000; // registration closes when it starts
+          await api(baseUrl.origin, 'POST', '/api/admin/contests', {
+            cookie: admin.cookie,
+            body: {
+              title: slug,
+              slug,
+              problemIds,
+              startAt: new Date(startAt).toISOString(),
+              endAt: new Date(startAt + 6 * 3_600_000).toISOString(),
+            },
+          });
+
+          const resultPath = join(workDir, `${slug}.json`);
           output = await tsx(
             'api/src/scripts/simulate-contest.ts',
             ['--load', `--contest=${slug}`],
@@ -427,16 +443,19 @@ async function main(): Promise<void> {
               if (/warn|error|rate limited|warm-up \d/i.test(line)) log(`  ${line.trim()}`);
             },
           );
-        } finally {
-          peakMemory = memory.stop();
+          result = JSON.parse(readFileSync(resultPath, 'utf8')) as LoadWindowResult;
+          analysed = analyseRun(round, id, result, memory.stop());
+        } catch (err) {
+          const runMemory = memory?.stop() ?? { workerPeakMemoryMb: null, hostMinFreeMemoryMb: os.freemem() / 1048576 };
+          if (interrupted) throw err;
+          output = err instanceof Error ? err.message : String(err);
+          analysed = failedRun(round, id, 'see the output below', runMemory);
         }
 
-        const result: LoadWindowResult = JSON.parse(readFileSync(resultPath, 'utf8'));
-        const analysed = analyseRun(round, id, result, peakMemory);
         runs.push(analysed);
         const wallSeconds = Math.round((Date.now() - runStart) / 1000);
         // One compact array per submission: [problem, solution kind, verdict, latency ms].
-        rawRuns.push({ ...analysed, wallSeconds, submissions: result.outcomes.map((o) => [o.slug, o.kind, o.verdict, o.latencyMs]) });
+        rawRuns.push({ ...analysed, wallSeconds, submissions: (result?.outcomes ?? []).map((o) => [o.slug, o.kind, o.verdict, o.latencyMs]) });
         transcript += `\n##### round ${round}, setup ${id}: ${setup.label} (${wallSeconds}s in total)\n`;
         transcript += lines(output).filter((line) => !line.includes('[in-flight')).join('\n') + '\n';
 
@@ -463,7 +482,7 @@ async function main(): Promise<void> {
         writeFileSync(`${outputBase}.json`, JSON.stringify({ environment, minutes: MINUTES, setups: labels, runs: rawRuns }) + '\n');
 
         log(
-          `  ${analysed.verdictsPerMin.toFixed(1)} verdicts/min, ${analysed.invalidReasons.length ? `INVALID: ${analysed.invalidReasons.join(', ')}` : 'valid'}, ` +
+          `  ${analysed.verdictsPerMin?.toFixed(1) ?? 'no'} verdicts/min, ${analysed.invalidReasons.length ? `INVALID: ${analysed.invalidReasons.join(', ')}` : 'valid'}, ` +
             `${analysed.falseRuntimeErrors} false RE, took ${wallSeconds}s`,
         );
         const remaining = ((Date.now() - startedAt) / runs.length) * (total - runs.length);
