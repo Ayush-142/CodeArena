@@ -1,10 +1,10 @@
 import Docker from 'dockerode';
-import type { Duplex } from 'node:stream';
+import type { Duplex, Readable } from 'node:stream';
 import * as tar from 'tar-stream';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { BoundedOutput, truncateUtf8 } from './boundedOutput.js';
+import { BoundedOutput, readAtMost, truncateUtf8 } from './boundedOutput.js';
 import { positiveIntEnv } from './env.js';
 import {
   WRAPPER_SCRIPT,
@@ -51,6 +51,18 @@ const DOCKER_STALL_TIMEOUT_MS = 15_000;
 // any problem (16 bytes at the time of writing), or correct solutions to it can't pass.
 const MAX_STDOUT_BYTES = positiveIntEnv('MAX_STDOUT_BYTES', 1024 * 1024);
 const MAX_COMPILE_ERROR_BYTES = 8 * 1024;
+// A compiled program larger than this gets CE. The worker holds the binary in memory for the
+// whole submission, and a one-line global array is enough to make it hundreds of MB.
+const MAX_BINARY_BYTES = positiveIntEnv('MAX_BINARY_BYTES', 64 * 1024 * 1024);
+const BINARY_TOO_LARGE = `compiled program is too large (limit: ${+(MAX_BINARY_BYTES / 1024 / 1024).toFixed(2)} MB)`;
+// RLIMIT_FSIZE for the compile, in the 512-byte blocks dash's `ulimit -f` takes. Applies to every
+// file g++ writes, so an oversized program is stopped at the assembler or linker, before it can
+// fill the disk.
+const COMPILE_FILE_BLOCKS = Math.ceil(MAX_BINARY_BYTES / 512);
+// What g++ prints when that limit kills one of its subprocesses with SIGXFSZ.
+const FILE_LIMIT_PATTERN = /File size limit exceeded signal terminated program/;
+// Room for the tar header, padding and trailer around the binary in Docker's archive.
+const TAR_OVERHEAD_BYTES = 16 * 1024;
 const MAX_WRAPPER_REPORT_BYTES = 1024; // the report is one short line
 const POLL_INTERVAL_MS = 10;
 // Upper bound on waiting for an exec's output stream to end once the exec itself has exited.
@@ -107,15 +119,6 @@ function buildTar(entries: { name: string; content: string }[]): Promise<Buffer>
     pack.on('data', (chunk: Buffer) => chunks.push(chunk));
     pack.on('end', () => resolve(Buffer.concat(chunks)));
     pack.on('error', reject);
-  });
-}
-
-function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  return new Promise((resolve, reject) => {
-    stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-    stream.on('end', () => resolve(Buffer.concat(chunks)));
-    stream.on('error', reject);
   });
 }
 
@@ -237,7 +240,7 @@ export async function compileCode(code: string): Promise<CompileResult> {
 
     const compile = await execBounded(
       container,
-      ['sh', '-c', `g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
+      ['sh', '-c', `ulimit -f ${COMPILE_FILE_BLOCKS} && g++ ${COMPILE_FLAGS} -o /tmp/a.out /tmp/main.cpp`],
       {
         timeoutMs: COMPILE_TIMEOUT_MS,
         maxStdoutBytes: MAX_COMPILE_ERROR_BYTES,
@@ -252,11 +255,15 @@ export async function compileCode(code: string): Promise<CompileResult> {
       return { ok: false, compileError: `compilation timed out after ${COMPILE_TIMEOUT_MS / 1000}s` };
     }
     if (compile.exitCode !== 0) {
+      if (FILE_LIMIT_PATTERN.test(compile.stderr)) return { ok: false, compileError: BINARY_TOO_LARGE };
       return { ok: false, compileError: truncateUtf8(compile.stderr || compile.stdout, MAX_COMPILE_ERROR_BYTES) };
     }
 
     const archiveStream = await container.getArchive({ path: '/tmp/a.out' });
-    const binaryTar = await streamToBuffer(archiveStream);
+    // Enforced again here: this is what actually bounds worker memory, whatever happened inside
+    // the container.
+    const binaryTar = await readAtMost(archiveStream as Readable, MAX_BINARY_BYTES + TAR_OVERHEAD_BYTES);
+    if (!binaryTar) return { ok: false, compileError: BINARY_TOO_LARGE };
     return { ok: true, binaryTar };
   } finally {
     await container.remove({ force: true }).catch(() => {});

@@ -7,11 +7,13 @@
 //   npm run verify:sandbox --workspace worker
 import Docker from 'dockerode';
 import { readFileSync, readdirSync } from 'node:fs';
+import type { Readable } from 'node:stream';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { judge } from '../judge.js';
 import { runSamples } from '../run.js';
 import type { ProblemDoc } from '../models/Problem.js';
+import { readAtMost } from '../boundedOutput.js';
 import { compileCode, JUDGE_IMAGE, RunSandbox } from '../sandbox.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -270,6 +272,52 @@ int main() {
   );
 }
 
+async function measureRise<T>(body: () => Promise<T>): Promise<{ result: T; riseMb: number }> {
+  const before = process.memoryUsage().rss;
+  let peak = before;
+  const sampler = setInterval(() => (peak = Math.max(peak, process.memoryUsage().rss)), 5);
+  try {
+    const result = await body();
+    peak = Math.max(peak, process.memoryUsage().rss);
+    return { result, riseMb: Math.round((peak - before) / 1e6) };
+  } finally {
+    clearInterval(sampler);
+  }
+}
+
+async function binaryCap(): Promise<void> {
+  // Bytes of initialised data. The linker runs out of memory on the larger one even without a
+  // cap; the smaller one links, so only the cap keeps it out of the worker's memory.
+  for (const [label, ints] of [['800 MB', 200_000_000], ['240 MB', 60_000_000]] as const) {
+    const huge = `int a[${ints}] = {1}; int main() {}`;
+    const { result, riseMb } = await measureRise(() => judge(huge, makeProblem('b', LIMITS, ['1']), async () => '1'));
+    const ok = result.verdict === 'CE' && /too large/.test(result.compileError ?? '') && riseMb < 50;
+    check(`${label} program -> CE with a clear message, small memory rise`, ok, { ...result, riseMb });
+  }
+  const allowed = await compileCode('int a[10000000] = {1}; int main() {}');
+  check('40 MB program still compiles', allowed.ok);
+
+  // The compile-time limit stops the cases above first, so exercise the streaming cap on a real
+  // Docker archive separately.
+  const container = await docker.createContainer({
+    Image: JUDGE_IMAGE,
+    Cmd: ['sh', '-c', 'truncate -s 800M /tmp/a.out'],
+    HostConfig: { NetworkMode: 'none' },
+  });
+  try {
+    await container.start();
+    await container.wait();
+    const read = await measureRise(async () =>
+      readAtMost((await container.getArchive({ path: '/tmp/a.out' })) as Readable, 64 * 1024 * 1024),
+    );
+    check('streaming cap abandons an 800 MB archive at 64 MB', read.result === null && read.riseMb < 150, {
+      riseMb: read.riseMb,
+    });
+  } finally {
+    await container.remove({ force: true });
+  }
+}
+
 async function outputCap(): Promise<void> {
   const code = `#include <cstdio>
 #include <cstring>
@@ -282,12 +330,7 @@ int main() {
 }`;
   await withSandbox(code, async (sandbox) => {
     await sandbox.run('1'); // warm up buffers and JIT before taking the baseline
-    const before = process.memoryUsage().rss;
-    let peak = before;
-    const sampler = setInterval(() => (peak = Math.max(peak, process.memoryUsage().rss)), 5);
-    const flood = await sandbox.run('0');
-    clearInterval(sampler);
-    const riseMb = Math.round((peak - before) / 1e6);
+    const { result: flood, riseMb } = await measureRise(() => sandbox.run('0'));
     check('endless output -> output-limit (RE), small memory rise', flood.kind === 'output-limit' && riseMb < 50, {
       kind: flood.kind,
       kept: 'stdout' in flood ? flood.stdout.length : null,
@@ -316,6 +359,7 @@ const started = Date.now();
 // 500 trivial runs, whose rate is limited by the Docker daemon.
 await containerCount();
 await outputCap();
+await binaryCap();
 await tampering();
 await trivialRuns();
 await Promise.all(['is-prime', 'two-sum', 'longest-increasing-subsequence'].map(solutions));

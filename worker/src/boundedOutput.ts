@@ -1,4 +1,4 @@
-import { Writable } from 'node:stream';
+import { type Readable, Writable } from 'node:stream';
 
 /** Collects at most maxBytes; the rest is discarded as it streams in, never held in memory. */
 export class BoundedOutput extends Writable {
@@ -31,6 +31,32 @@ export class BoundedOutput extends Writable {
   text(): string {
     return Buffer.concat(this.chunks).toString('utf8');
   }
+}
+
+/**
+ * Reads a whole stream, or returns null and destroys it as soon as it exceeds maxBytes, so an
+ * oversized stream is never held in memory.
+ */
+export function readAtMost(stream: Readable, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  return new Promise((resolve, reject) => {
+    stream.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        chunks.length = 0;
+        resolve(null);
+        stream.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+    // Without this, a connection cut mid-transfer would leave the caller waiting forever.
+    // Ignored if the promise has already settled.
+    stream.on('close', () => reject(new Error('stream closed before it ended')));
+  });
 }
 
 /** Longest prefix of text that fits in maxBytes of UTF-8 without splitting a character. */
