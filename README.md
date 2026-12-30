@@ -106,9 +106,11 @@ for the full reasoning and the alternative that was rejected.
   stuff."
 - **Push for speed, pull for correctness** (§8) — every socket event is a "go refetch" nudge; the
   REST response is always the source of truth. A dropped WebSocket message never corrupts state.
-- **Scoring idempotency via `ZINCRBY`** (§5, §7) — a worker-side idempotency flag
-  (`contestScored`) plus an atomic Redis increment means a BullMQ retry can never double-count a
-  contest score.
+- **Scores are recalculated, not incremented** (§5, §7) — after each contest verdict the worker works
+  out that user's whole score from MongoDB and writes it with `ZADD`, under a per-contest Redis lock.
+  So the order in which verdicts arrive, parallel workers and repeated jobs can't change the result,
+  and live, rebuilt and final standings match. A `ready` marker keeps an incomplete board from being
+  shown after a Redis flush. Users with only CE or unjudged submissions aren't on the board.
 - **Hint quota is a four-gate, refundable budget** (§9) — the entire deployed app shares a
   confirmed 20-requests/day Gemini quota; per-user, per-minute, and per-day gates all provisionally
   consume and refund on failure, and a content-addressed cache serves repeat failures for free.
@@ -118,8 +120,9 @@ for the full reasoning and the alternative that was rejected.
 
 ## Scaling & performance
 
-The architecture is deliberately built so scaling out is a deployment change, not a code change
-— see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
+Workers and API instances can be added without code changes, because everything they share is in
+MongoDB and Redis. That needed work in the code first: scoring used to depend on the order of the
+verdicts. `npm run verify:scaling` checks it with two workers and two API instances — see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
 full 10x/100x/beyond story. It was previously deployed on a single Azure B2s VM (2 vCPU / 4GB RAM)
 running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
 
@@ -268,6 +271,15 @@ five minutes and needs only the judge image, no Mongo/Redis/storage):
 
 ```bash
 npm run verify:sandbox --workspace worker
+```
+
+After changing contest scoring, the queue or sockets, check them with two workers and two API
+instances (manual, not part of CI; takes about a minute). It starts its own MongoDB and Redis on ports
+13001 to 13004 and 13011, needs the judge image, and removes everything afterwards:
+
+```bash
+npm run verify:scaling                      # everything
+npm run verify:scaling -- --only=scoring    # one group; the script's header lists them
 ```
 
 ### Time limits

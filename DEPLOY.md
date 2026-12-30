@@ -356,6 +356,10 @@ docker compose -f docker-compose.prod.yml --env-file .env.production --profile j
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
+If you run more than one worker, stop all the old ones before starting any that contain the change to
+recalculated contest scores (`worker/src/leaderboard.ts`). Older workers add to a score with `ZINCRBY`,
+which corrupts a live board that newer ones also write to. MongoDB isn't affected.
+
 **Full stop** (keeps volumes — Mongo/Silo/Caddy cert data survive):
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production down

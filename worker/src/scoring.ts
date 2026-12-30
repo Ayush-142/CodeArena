@@ -2,81 +2,90 @@ import type { HydratedDocument } from 'mongoose';
 import { Submission, SubmissionDoc } from './models/Submission.js';
 import { Contest } from './models/Contest.js';
 import { redisClient } from './redis.js';
+import {
+  invalidateBoard,
+  lockRetryPause,
+  scoreUser,
+  setBoardScore,
+  tryLockBoard,
+  unlockBoard,
+  type SetScoreResult,
+} from './leaderboard.js';
 
-// ZSET score packing (see ARCHITECTURE.md §7 / Phase 5 plan decision #2):
-//   score = solvedCount * MULTIPLIER - penaltyMinutes
-// Additive per solved problem because the total is linear in per-problem contributions:
-// each first-AC event applies one ZINCRBY of (MULTIPLIER - penaltyForThatProblem), and
-// summing those across a user's solved problems reconstructs the formula above exactly.
-// Decode (done on the read side, api/src/contests/rebuild.ts unpackScore):
-//   solvedCount = Math.ceil(score / MULTIPLIER)  — NOT Math.floor; see unpackScore's
-//   comment for why floor silently under-counts solvedCount by 1 whenever penalty > 0.
-//   penaltyMinutes = solvedCount * MULTIPLIER - score
-// Assumption, safe for any real contest: total penalty stays under MULTIPLIER minutes.
-const MULTIPLIER = 1e7;
+const SCORED_STATUSES = ['AC', 'WA', 'TLE', 'MLE', 'RE'];
 
-// Wrong-attempt penalty per ICPC/Codeforces convention. CE deliberately excluded —
-// a compile error isn't a "wrong answer attempt" under this scoring scheme.
-const SCORED_WRONG_STATUSES = ['WA', 'TLE', 'MLE', 'RE'];
-const WRONG_ATTEMPT_PENALTY_MINUTES = 20;
+// A score update holds the lock for a few milliseconds and a rebuild for up to a few seconds. When
+// waiting takes longer than this, the board is left to the next read instead of holding up judging.
+const LOCK_WAIT_MS = 5_000;
 
-// Called once per judged submission, right after the worker writes the verdict.
-// Only ever acts on contest submissions whose verdict is AC — everything else is a
-// no-op by design (wrong attempts are folded into the eventual AC's penalty, not
-// scored individually; see the plan's scoring-formula decision).
+/**
+ * Called after every judged submission, once its verdict is saved. Recalculates the user's whole
+ * score from MongoDB and writes the result, rather than adding this submission's part to it. So
+ * verdicts may arrive in any order, at the same time, or twice: the last calculation always covers
+ * them all.
+ *
+ * Throws if the board couldn't be updated, after making sure that the next read rebuilds it.
+ */
 export async function scoreContestSubmission(submission: HydratedDocument<SubmissionDoc>): Promise<void> {
-  if (!submission.contestId || submission.status !== 'AC') return;
+  if (!submission.contestId || !SCORED_STATUSES.includes(submission.status)) return;
+  const contestId = submission.contestId.toString();
 
-  // Idempotency guard against BullMQ retry / stalled-job re-pickup: claims this
-  // submission for scoring exactly once. If a retry lands here after a prior attempt
-  // already flipped this flag, this update matches nothing and we skip — no double
-  // ZINCRBY. (Known gap: a crash between this claim succeeding and the ZINCRBY below
-  // would under-count once; accepted, self-heals at the next rebuild/finalization,
-  // which recompute standings from final on-disk submission statuses, not from this
-  // flag or live Redis state.)
-  const claimed = await Submission.findOneAndUpdate(
-    { _id: submission._id, contestScored: { $ne: true } },
-    { $set: { contestScored: true } },
-  );
-  if (!claimed) return;
+  let failure: unknown;
+  try {
+    const result = await updateScore(contestId, submission);
+    if (result === 'ignored' || result === 'unchanged') return;
+    if (result === 'lock-lost') throw new Error('leaderboard lock expired during a score update');
+  } catch (err) {
+    failure = err;
+    await invalidateWithRetry(contestId);
+  }
+  // Also when the board isn't ready: the viewers' refetch is what rebuilds it.
+  await redisClient.publish('ch:leaderboard', JSON.stringify({ contestId }));
+  if (failure) throw failure;
+}
 
-  const contest = await Contest.findById(submission.contestId).select('startAt endAt isFinalized').lean();
-  if (!contest) return;
-  // Defensive belt-and-suspenders: the API's gating check (routes/submissions.ts)
-  // already refuses to create a contest submission once the contest isn't "running",
-  // so createdAt should never exceed endAt in practice. Kept here in case that
-  // invariant is ever violated by a future code path.
-  if (submission.createdAt.getTime() > contest.endAt.getTime()) return;
-  if (contest.isFinalized) return;
+async function updateScore(
+  contestId: string,
+  submission: HydratedDocument<SubmissionDoc>,
+): Promise<SetScoreResult | 'ignored'> {
+  const token = await lockBoard(contestId);
+  try {
+    // Read while holding the lock, as finalization does: once a contest is finalized, a late
+    // verdict must not change its board.
+    const contest = await Contest.findById(contestId).select('startAt endAt isFinalized').lean();
+    if (!contest || contest.isFinalized || submission.createdAt > contest.endAt) return 'ignored';
 
-  // Known race, not fixed here: if two ACs for the same (user, problem) are judged
-  // concurrently by two workers, this check can run for the later one while the
-  // earlier one is still `status:"running"` (not yet AC), find nothing, and score —
-  // then the earlier one lands and scores too, transiently double-counting
-  // solvedCount on the live ZSET. Accepted: self-heals at the next rebuild/finalize
-  // pass, since computeStandings always recomputes "first AC" from final on-disk
-  // statuses, not from live ZINCRBY history. See the plan's edge-case table.
-  const earlierAc = await Submission.exists({
-    contestId: submission.contestId,
-    userId: submission.userId,
-    problemId: submission.problemId,
-    status: 'AC',
-    createdAt: { $lt: submission.createdAt },
-  });
-  if (earlierAc) return; // not the first AC for this (user, problem) — no-op
+    const submissions = await Submission.find({
+      contestId: submission.contestId,
+      userId: submission.userId,
+      createdAt: { $lte: contest.endAt },
+    })
+      .select('problemId status createdAt')
+      .lean();
+    const standing = scoreUser(submissions, contest.startAt);
+    if (!standing) return 'ignored';
+    return await setBoardScore(redisClient, contestId, token, submission.userId.toString(), standing);
+  } finally {
+    await unlockBoard(redisClient, contestId, token);
+  }
+}
 
-  const wrongCount = await Submission.countDocuments({
-    contestId: submission.contestId,
-    userId: submission.userId,
-    problemId: submission.problemId,
-    status: { $in: SCORED_WRONG_STATUSES },
-    createdAt: { $lt: submission.createdAt },
-  });
+async function lockBoard(contestId: string): Promise<string> {
+  for (const deadline = Date.now() + LOCK_WAIT_MS; ; await lockRetryPause()) {
+    const token = await tryLockBoard(redisClient, contestId);
+    if (token) return token;
+    if (Date.now() > deadline) throw new Error(`leaderboard still locked after ${LOCK_WAIT_MS}ms`);
+  }
+}
 
-  const minutes = Math.floor((submission.createdAt.getTime() - contest.startAt.getTime()) / 60000);
-  const penaltyMinutes = minutes + WRONG_ATTEMPT_PENALTY_MINUTES * wrongCount;
-  const scoreDelta = MULTIPLIER - penaltyMinutes;
-
-  await redisClient.zIncrBy(`lb:${submission.contestId.toString()}`, scoreDelta, submission.userId.toString());
-  await redisClient.publish('ch:leaderboard', JSON.stringify({ contestId: submission.contestId.toString() }));
+// Retried because a command that is in flight when the connection drops fails at once, while the
+// next one waits for the connection to return.
+async function invalidateWithRetry(contestId: string, attempts = 3): Promise<void> {
+  try {
+    await invalidateBoard(redisClient, contestId);
+  } catch (err) {
+    if (attempts <= 1) throw err;
+    await lockRetryPause();
+    await invalidateWithRetry(contestId, attempts - 1);
+  }
 }

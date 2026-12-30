@@ -18,6 +18,7 @@
     "recover": "npm --workspace api run recover",
     "benchmark:local": "tsx scripts/local-benchmark.ts",
     "benchmark:small": "node --import tsx scripts/small-benchmark.ts",
+    "verify:scaling": "node --import tsx scripts/verify-scaling.ts",
     "timings:local": "tsx scripts/step-timings.ts",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",

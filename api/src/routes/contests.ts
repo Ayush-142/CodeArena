@@ -7,12 +7,12 @@ import { requireAuth } from '../middleware/auth.js';
 import { AppError, asyncHandler } from '../middleware/errors.js';
 import { redisClient } from '../redis/client.js';
 import {
-  unpackScore,
-  rebuildRedisLeaderboard,
+  ensureBoardReady,
   tryFinalizeContest,
   backfillFinalStandingsCells,
   computeUserStandingsCells,
 } from '../contests/rebuild.js';
+import { boardKey, unpackScore } from '../contests/leaderboard.js';
 
 export const contestsRouter = Router();
 
@@ -170,6 +170,12 @@ contestsRouter.get(
       }
     }
 
+    // May rebuild the board first (after a Redis flush, or if a verdict couldn't be written to it).
+    if (!contest!.isFinalized && (await ensureBoardReady(id)) === 'finalized') {
+      contest = await Contest.findById(id).lean();
+      if (!contest) throw new AppError(404, 'NOT_FOUND', 'contest not found');
+    }
+
     const problems = buildProblemColumns(contest!.problemIds);
 
     if (contest!.isFinalized) {
@@ -207,14 +213,7 @@ contestsRouter.get(
       return;
     }
 
-    const key = `lb:${id}`;
-    // Self-healing Redis-flush recovery (decision #7): if the ZSET is missing, rebuild
-    // it from Mongo via the same algorithm finalization uses, before serving this read.
-    const exists = await redisClient.exists(key);
-    if (!exists) {
-      await rebuildRedisLeaderboard(id, contest!.endAt);
-    }
-
+    const key = boardKey(id);
     const total = await redisClient.zCard(key);
     const entries = await redisClient.zRangeWithScores(key, offset, offset + limit - 1, { REV: true });
     const userIds = entries.map((e) => String(e.value));

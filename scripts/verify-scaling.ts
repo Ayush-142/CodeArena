@@ -1,0 +1,401 @@
+// Checks that several workers and API instances together stay correct: contest scoring.
+// Uses real MongoDB and Redis containers (the isolated stack of scripts/bench), and runs two
+// real API and two real worker processes from source. Not part of CI, which has no infrastructure.
+//
+//   npm run verify:scaling                         everything, about a minute
+//   npm run verify:scaling -- --only=scoring       or: races, flush, realJudge
+//   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
+//
+// Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge, which needs
+// the judge image. Only judging: the queue, the job, the verdict and the scoring are the real code.
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import mongoose from 'mongoose';
+import { Contest } from '../api/src/models/Contest.js';
+import { Problem } from '../api/src/models/Problem.js';
+import { Submission } from '../api/src/models/Submission.js';
+import { User } from '../api/src/models/User.js';
+import {
+  ROOT, TEMP_PREFIX, TEMP_ROOT, TSX_LOADER,
+  arg, assertLocalDocker, assertNoLeftovers, cleanup, compose, configureStack, isInterrupted, log, runMain, sleep,
+} from './bench/stack.js';
+
+const REDIS_PORT = 13002;
+const API_PORTS = [13001, 13011];
+const REDIS_URL = `redis://127.0.0.1:${REDIS_PORT}`;
+const MONGO_URI = `mongodb://127.0.0.1:${REDIS_PORT + 1}/codearena`;
+const JWT_SECRET = randomBytes(32).toString('hex');
+const CODE = resolve(arg('code') ?? ROOT);
+const MINUTE = 60_000;
+
+let failures = 0;
+function check(name: string, ok: boolean, detail: unknown = ''): void {
+  if (!ok) failures++;
+  const text = typeof detail === 'string' ? detail : JSON.stringify(detail);
+  log(`${ok ? 'PASS' : 'FAIL'}  ${name}${text ? `  [${text.slice(0, 400)}]` : ''}`);
+}
+
+async function until<T>(what: string, probe: () => Promise<T | undefined | false | null>, timeoutMs = 30_000): Promise<T> {
+  for (const deadline = Date.now() + timeoutMs; ; await sleep(25)) {
+    if (isInterrupted()) throw new Error('interrupted');
+    const value = await probe();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+  }
+}
+
+// --- Processes under test ------------------------------------------------------------------------
+
+const processes = new Set<ChildProcess>();
+let workDir = '';
+
+function readLog(name: string): string {
+  const file = join(workDir, `${name}.log`);
+  return existsSync(file) ? readFileSync(file, 'utf8') : '';
+}
+
+function start(name: string, entry: string, env: NodeJS.ProcessEnv, preload: string[] = []): ChildProcess {
+  const imports = [TSX_LOADER, ...preload].flatMap((url) => ['--import', url]);
+  // Runs in workDir, so that no .env file in the repo can point it at another server.
+  const child = spawn(process.execPath, [...imports, join(CODE, entry)], {
+    cwd: workDir,
+    env: {
+      PATH: process.env.PATH, HOME: process.env.HOME, DOCKER_HOST: process.env.DOCKER_HOST,
+      NODE_ENV: 'production', MONGO_URI, REDIS_URL, JWT_SECRET, GEMINI_API_KEY: 'unused', ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const file = createWriteStream(join(workDir, `${name}.log`));
+  child.stdout!.pipe(file);
+  child.stderr!.pipe(file);
+  processes.add(child);
+  child.on('exit', () => processes.delete(child));
+  return child;
+}
+
+async function stopAll(children: Iterable<ChildProcess>): Promise<void> {
+  await Promise.all([...children].map(async (child) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((done) => child.once('exit', done));
+    child.kill('SIGTERM');
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+    await exited;
+    clearTimeout(timer);
+  }));
+}
+
+async function startWorkers(fakeJudge: boolean): Promise<ChildProcess[]> {
+  const preload = fakeJudge ? [pathToFileURL(join(ROOT, 'scripts/bench/fake-judge-loader.mjs')).href] : [];
+  const names = [1, 2].map((n) => `worker${n}${fakeJudge ? '' : '-real'}`);
+  const workers = names.map((name) =>
+    start(name, 'worker/src/index.ts', { JUDGE_CONCURRENCY: fakeJudge ? '4' : '1' }, preload));
+  await until('the workers to start', async () =>
+    names.every((name) => readLog(name).includes('Worker ready')));
+  return workers;
+}
+
+// --- Contest data --------------------------------------------------------------------------------
+
+// Loaded after REDIS_URL is set, since these connect when they are imported.
+let queue: typeof import('../api/src/queue.js');
+let redis: typeof import('../api/src/redis/client.js')['redisClient'];
+
+interface TestContest { id: string; problems: string[]; startAt: number }
+
+async function createUsers(count: number): Promise<string[]> {
+  const users = await User.insertMany(
+    Array.from({ length: count }, () => {
+      const handle = `u${randomUUID().replaceAll('-', '').slice(0, 15)}`;
+      return { handle, handleLower: handle, email: `${handle}@example.test`, passwordHash: 'x' };
+    }),
+  );
+  return users.map((user) => user.id as string);
+}
+
+async function createContest(problemCount = 3): Promise<TestContest> {
+  const problems = await Problem.insertMany(
+    Array.from({ length: problemCount }, () => ({
+      slug: randomUUID(), title: 't', statementMd: 's', difficulty: 'easy', timeLimitMs: 1000, memoryLimitMb: 256,
+    })),
+  );
+  const startAt = Date.now() - 120 * MINUTE;
+  const contest = await Contest.create({
+    title: 't', slug: randomUUID(), startAt: new Date(startAt), endAt: new Date(startAt + 180 * MINUTE),
+    problemIds: problems.map((p) => p._id),
+  });
+  return { id: contest.id, problems: problems.map((p) => p.id as string), startAt };
+}
+
+interface Attempt { userId: string; problem: number; minute: number; verdict: string; delayMs?: number; at?: number }
+
+async function submit(contest: TestContest, attempts: Attempt[], copies = 1): Promise<string[]> {
+  const docs = await Submission.insertMany(
+    attempts.map(({ userId, problem, minute, ...code }) => ({
+      userId, problemId: contest.problems[problem], contestId: contest.id, code: JSON.stringify(code), language: 'cpp',
+      idempotencyKey: randomUUID(), createdAt: new Date(contest.startAt + minute * MINUTE),
+    })),
+  );
+  const ids = docs.map((doc) => doc.id as string);
+  await queue.submissionsQueue.addBulk(
+    Array.from({ length: copies }, () => ids.map((submissionId) => ({ name: 'judge', data: { submissionId } }))).flat(),
+  );
+  return ids;
+}
+
+/** Waits until no job is left, so that scoring, which follows the verdict, has finished too. */
+const allJudged = () =>
+  until('all jobs to finish', async () => {
+    const counts = await queue.submissionsQueue.getJobCounts('waiting', 'active', 'delayed', 'prioritized');
+    return Object.values(counts).every((n) => n === 0);
+  });
+
+interface Row { userId: string; rank: number; solvedCount: number; penaltyMinutes: number }
+
+async function standings(contestId: string, port = API_PORTS[0]): Promise<{ rows: Row[]; isFinalized: boolean }> {
+  const res = await fetch(`http://127.0.0.1:${port}/api/contests/${contestId}/leaderboard?limit=100`);
+  if (!res.ok) throw new Error(`leaderboard returned ${res.status}: ${await res.text()}`);
+  const body = (await res.json()) as { rows: Row[]; isFinalized: boolean };
+  const rows = body.rows.map(({ userId, rank, solvedCount, penaltyMinutes }) => ({ userId, rank, solvedCount, penaltyMinutes }));
+  return { rows, isFinalized: body.isFinalized };
+}
+
+/** Deletes everything about the contest's board, as a Redis flush would. */
+async function forgetBoard(contestId: string): Promise<void> {
+  const keys = await redis.keys(`lb:${contestId}*`);
+  if (keys.length) await redis.del(keys);
+}
+
+async function finalStandings(contest: TestContest): Promise<Row[]> {
+  await Contest.updateOne({ _id: contest.id }, { $set: { endAt: new Date(Date.now() - 1000) } });
+  const final = await standings(contest.id);
+  if (!final.isFinalized) throw new Error('the contest was not finalized');
+  return final.rows;
+}
+
+const score = (rows: Row[], userId: string) => {
+  const row = rows.find((r) => r.userId === userId);
+  return row ? `${row.solvedCount} solved, ${row.penaltyMinutes} penalty` : 'not on the board';
+};
+
+// --- Checks --------------------------------------------------------------------------------------
+
+async function races(): Promise<void> {
+  const ROUNDS = 100;
+  const contest = await createContest(1);
+  const users = await createUsers(ROUNDS);
+  await standings(contest.id); // a viewer is there from the start
+  for (let i = 0; i < ROUNDS; i += 4) {
+    // Both of a user's verdicts are due within 15 ms, in either order: a gap of a few ms is what lets
+    // one be scored before the other is saved.
+    const at = Date.now() + 60;
+    await submit(contest, users.slice(i, i + 4).flatMap((userId) =>
+      [10, 11].map((minute) => ({ userId, problem: 0, minute, verdict: 'AC', at: at + Math.random() * 15 }))));
+    await allJudged();
+  }
+  const { rows } = await standings(contest.id);
+  const wrong = users.filter((userId) => score(rows, userId) !== '1 solved, 10 penalty');
+  check(`two ACs judged at once, ${ROUNDS} times: always one solve`, rows.length === ROUNDS && wrong.length === 0, {
+    wrong: wrong.length, example: wrong.length ? score(rows, wrong[0]) : undefined,
+  });
+
+  const [late] = await createUsers(1);
+  const second = await createContest(1);
+  await standings(second.id);
+  await submit(second, [
+    { userId: late, problem: 0, minute: 5, verdict: 'WA', delayMs: 400 },
+    { userId: late, problem: 0, minute: 10, verdict: 'AC' },
+  ]);
+  await allJudged();
+  const got = score((await standings(second.id)).rows, late);
+  check('earlier WA that finishes after the AC adds its penalty', got === '1 solved, 30 penalty', got);
+}
+
+async function scoring(): Promise<void> {
+  const verdicts = ['AC', 'AC', 'WA', 'WA', 'TLE', 'RE', 'MLE', 'CE'];
+  const pick = <T,>(items: T[]) => items[Math.floor(Math.random() * items.length)];
+  let mismatches = 0;
+  let noSolves = 0;
+  let detail: unknown;
+  const ROUNDS = 8;
+  for (let round = 0; round < ROUNDS; round++) {
+    const contest = await createContest(3);
+    const users = await createUsers(12);
+    await standings(contest.id);
+    const attempts: Attempt[] = Array.from({ length: 80 }, () => ({
+      userId: pick(users.slice(2)), problem: pick([0, 1, 2]), minute: Math.floor(Math.random() * 119),
+      verdict: pick(verdicts), delayMs: Math.random() * 40,
+    }));
+    attempts.push({ userId: users[0], problem: 0, minute: 3, verdict: 'WA' }); // on the board with no solves
+    attempts.push({ userId: users[1], problem: 0, minute: 3, verdict: 'CE' }); // not on it at all
+    await submit(contest, attempts, 2); // every job twice
+    await allJudged();
+    const live = (await standings(contest.id)).rows;
+    await forgetBoard(contest.id);
+    const rebuilt = (await standings(contest.id, API_PORTS[1])).rows;
+    const final = await finalStandings(contest);
+    noSolves += live.filter((row) => row.solvedCount === 0).length;
+    const ok = isDeepStrictEqual(live, rebuilt) && isDeepStrictEqual(rebuilt, final) &&
+      score(final, users[0]) === '0 solved, 0 penalty' && score(final, users[1]) === 'not on the board';
+    if (!ok) {
+      mismatches++;
+      detail ??= [live, rebuilt, final].map((rows) => rows.map((r) => `${r.solvedCount}/${r.penaltyMinutes}`).join(' '));
+    }
+  }
+  check(`random verdict order, every job twice, ${ROUNDS} contests: live = rebuilt = final`, mismatches === 0, {
+    mismatches, usersWithNoSolves: noSolves, detail,
+  });
+
+  // A verdict that arrives when the contest is already final (its job was stuck past the grace period).
+  const contest = await createContest(1);
+  const [userId, other] = await createUsers(2);
+  await submit(contest, [{ userId: other, problem: 0, minute: 1, verdict: 'AC' }]);
+  await allJudged();
+  await Contest.updateOne({ _id: contest.id }, { $set: { endAt: new Date(contest.startAt + 60 * MINUTE) } });
+  const before = await standings(contest.id);
+  const board = () => redis.zRangeWithScores(`lb:${contest.id}`, 0, -1);
+  const boardBefore = await board();
+  await submit(contest, [{ userId, problem: 0, minute: 2, verdict: 'AC' }]);
+  await allJudged();
+  const same = before.isFinalized && isDeepStrictEqual(await board(), boardBefore) && isDeepStrictEqual(await standings(contest.id), before);
+  check('late verdict changes neither the final standings nor the board in Redis', same);
+}
+
+async function flush(): Promise<void> {
+  const contest = await createContest(2);
+  const users = await createUsers(10);
+  await submit(contest, users.map((userId, i) => ({ userId, problem: 0, minute: i, verdict: 'AC' })));
+  await allJudged();
+  const before = (await standings(contest.id)).rows.length;
+  await redis.flushAll();
+  await submit(contest, [{ userId: users[0], problem: 1, minute: 50, verdict: 'AC' }]);
+  await allJudged();
+  const { rows } = await standings(contest.id);
+  check('first verdict after a Redis flush: the full board returns', before === 10 && rows.length === 10 && rows[0].solvedCount === 2, {
+    before, after: rows.length,
+  });
+
+  const empty = await createContest(1);
+  await standings(empty.id);
+  await mongoose.connection.db!.setProfilingLevel('all');
+  const from = new Date();
+  for (let i = 0; i < 5; i++) await standings(empty.id, API_PORTS[i % 2]);
+  await mongoose.connection.db!.setProfilingLevel('off');
+  const reads = await mongoose.connection.db!.collection('system.profile').countDocuments({
+    ts: { $gte: from }, ns: 'codearena.submissions', 'command.filter.contestId': new mongoose.Types.ObjectId(empty.id),
+  });
+  check('empty board is not rebuilt on every read', reads === 0, { rebuildsIn5Reads: reads });
+
+  if (CODE !== ROOT) return; // the check below steers this checkout's own rebuild
+  // Rebuild reads MongoDB -> verdict saved -> worker can't get the lock -> rebuild finishes.
+  const { ensureBoardReady } = await import('../api/src/contests/rebuild.js');
+  const [first, second] = await createUsers(2);
+  const racing = await createContest(1);
+  await submit(racing, [{ userId: first, problem: 0, minute: 1, verdict: 'AC' }]);
+  await allJudged();
+  await forgetBoard(racing.id);
+  let finishRebuild = () => {};
+  const paused = new Promise<void>((done) => (finishRebuild = done));
+  let hasRead = false;
+  const find = Submission.find;
+  // Holds the rebuild back just after its first read of the submissions, and only that one.
+  Submission.find = ((...args: Parameters<typeof find>) => {
+    Submission.find = find;
+    const query = find.apply(Submission, args);
+    const lean = query.lean.bind(query);
+    query.lean = (() => lean().then(async (docs: unknown) => {
+      hasRead = true;
+      await paused;
+      return docs;
+    })) as never;
+    return query;
+  }) as never;
+  const rebuild = ensureBoardReady(racing.id);
+  await until('the rebuild to read MongoDB', async () => hasRead);
+  await submit(racing, [{ userId: second, problem: 0, minute: 2, verdict: 'AC' }]);
+  await until('the worker to give up on the lock', async () => (await redis.get(`lb:${racing.id}:invalidations`)) === '1');
+  const lockHeld = (await redis.exists(`lb:${racing.id}:lock`)) === 1;
+  finishRebuild();
+  await rebuild;
+  const after = (await standings(racing.id)).rows;
+  check('verdict saved during a rebuild, worker without the lock: the next read shows it', lockHeld && after.length === 2, {
+    rebuildStillHeldTheLock: lockHeld, rows: after.length,
+  });
+}
+
+/** The race again with real compiling and running, on fewer rounds. */
+async function realJudge(): Promise<void> {
+  const contest = await createContest(1);
+  const users = await createUsers(8);
+  await standings(contest.id);
+  const real = 'int main() {}'; // the problem has no tests, so anything that compiles is accepted
+  for (const userId of users) {
+    const docs = await Submission.insertMany([10, 11].map((minute) => ({
+      userId, problemId: contest.problems[0], contestId: contest.id, code: real, language: 'cpp',
+      idempotencyKey: randomUUID(), createdAt: new Date(contest.startAt + minute * MINUTE),
+    })));
+    await queue.submissionsQueue.addBulk(docs.map((doc) => ({ name: 'judge', data: { submissionId: doc.id } })));
+    await allJudged();
+  }
+  const { rows } = await standings(contest.id);
+  const wrong = users.filter((userId) => score(rows, userId) !== '1 solved, 10 penalty');
+  check(`real judging by two workers, two ACs at once, ${users.length} users: always one solve`, wrong.length === 0, { wrong: wrong.length });
+}
+
+async function main(): Promise<void> {
+  const only = arg('only')?.split(',');
+  const groups = { races, scoring, flush, realJudge };
+  const unknown = only?.filter((name) => !(name in groups));
+  if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
+  const wanted = (name: string) => !only || only.includes(name);
+
+  await assertLocalDocker();
+  await assertNoLeftovers();
+  workDir = mkdtempSync(join(TEMP_ROOT, TEMP_PREFIX));
+  configureStack(API_PORTS[0], REDIS_PORT, 'unused', 1);
+  let ok = false;
+  try {
+    log(`starting MongoDB, Redis, 2 APIs and 2 workers${CODE === ROOT ? '' : ` from ${CODE}`}...`);
+    await compose('up', '-d', '--wait', 'mongo', 'redis');
+    Object.assign(process.env, { REDIS_URL, JWT_SECRET, GEMINI_API_KEY: 'unused', INTEGRITY_ANALYSIS_ENABLED: 'false', LOG_LEVEL: 'error' });
+    await mongoose.connect(MONGO_URI);
+    await Promise.all([Contest, Problem, Submission, User].map((model) => (model as typeof Contest).init()));
+    queue = await import('../api/src/queue.js');
+    redis = (await import('../api/src/redis/client.js')).redisClient;
+
+    API_PORTS.forEach((port, i) => start(`api${i + 1}`, 'api/src/index.ts', { PORT: String(port) }));
+    await Promise.all(API_PORTS.map((port) => until(`the API on port ${port}`, () =>
+      fetch(`http://127.0.0.1:${port}/health`).then((res) => res.ok, () => false), 20_000)));
+    if (['races', 'scoring', 'flush'].some(wanted)) {
+      const workers = await startWorkers(true);
+      for (const group of [races, scoring, flush]) if (wanted(group.name)) await group();
+      await stopAll(workers);
+    }
+    if (wanted('realJudge')) {
+      const workers = await startWorkers(false);
+      await realJudge();
+      await stopAll(workers);
+    }
+    ok = failures === 0;
+    log(ok ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
+  } catch (err) {
+    for (const name of ['api1', 'api2', 'worker1', 'worker2', 'worker1-real', 'worker2-real']) {
+      const text = readLog(name);
+      if (text) log(`--- end of ${name}.log\n${text.slice(-1500)}`);
+    }
+    throw err;
+  } finally {
+    await stopAll(processes);
+    await queue?.closeQueues().catch(() => {});
+    await redis?.quit().catch(() => {});
+    await mongoose.disconnect().catch(() => {});
+    await cleanup();
+  }
+  process.exitCode = ok ? 0 : 1;
+}
+
+await runMain(main);
+process.exit();

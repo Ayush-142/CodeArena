@@ -4,38 +4,24 @@ const mocks = vi.hoisted(() => ({
   submission: {} as Record<string, unknown>,
   judge: vi.fn(),
   publish: vi.fn(),
-  zIncrBy: vi.fn(),
+  score: vi.fn(),
   updateOne: vi.fn(),
 }));
 
-// One in-memory submission shared by every attempt, standing in for the Mongo document. The real
-// scoring.ts runs against it, so these tests cover its claim logic and not a mock of it.
+// One in-memory submission shared by every attempt, standing in for the Mongo document.
 vi.mock('./models/Submission.js', () => ({
   Submission: {
     findById: async () => ({ ...mocks.submission, save: saveDoc }),
-    findOneAndUpdate: async (filter: { contestScored: { $ne: boolean } }, update: { $set: object }) => {
-      if (mocks.submission.contestScored === filter.contestScored.$ne) return null;
-      Object.assign(mocks.submission, update.$set);
-      return mocks.submission;
-    },
-    exists: async () => null,
-    countDocuments: async () => 0,
     updateOne: mocks.updateOne,
   },
 }));
 async function saveDoc(this: Record<string, unknown>) {
-  const { save: _save, contestScored: _unmodified, ...fields } = this;
+  const { save: _save, ...fields } = this;
   Object.assign(mocks.submission, fields);
 }
 vi.mock('./models/Problem.js', () => ({ Problem: { findById: async () => ({ slug: 'p' }) } }));
-vi.mock('./models/Contest.js', () => ({
-  Contest: {
-    findById: () => ({
-      select: () => ({ lean: async () => ({ startAt: new Date(0), endAt: new Date(1e12), isFinalized: false }) }),
-    }),
-  },
-}));
-vi.mock('./redis.js', () => ({ redisClient: { publish: mocks.publish, zIncrBy: mocks.zIncrBy } }));
+vi.mock('./redis.js', () => ({ redisClient: { publish: mocks.publish } }));
+vi.mock('./scoring.js', () => ({ scoreContestSubmission: mocks.score }));
 vi.mock('./metrics.js', () => ({ recordVerdict: vi.fn(), recordJudgeLatency: vi.fn() }));
 vi.mock('./judge.js', () => ({ judge: mocks.judge }));
 vi.mock('./logger.js', () => {
@@ -57,40 +43,40 @@ beforeEach(() => {
     code: '',
     status: 'queued',
     createdAt: new Date(60_000),
-    contestScored: false,
   };
   mocks.judge.mockResolvedValue({ verdict: 'AC', execTimeMs: 1 });
   mocks.updateOne.mockResolvedValue({ modifiedCount: 1 });
 });
 
 describe('processSubmissionJob', () => {
-  it('scores a contest AC once when the job is delivered twice', async () => {
+  it('scores only after the verdict is saved', async () => {
+    mocks.score.mockImplementation(async () => expect(mocks.submission.status).toBe('AC'));
     await processSubmissionJob(job);
-    await processSubmissionJob(job);
-    expect(mocks.zIncrBy).toHaveBeenCalledTimes(1);
+    expect(mocks.score).toHaveBeenCalledTimes(1);
   });
 
-  it('scores once when two copies of the job are judged concurrently', async () => {
-    await Promise.all([processSubmissionJob(job), processSubmissionJob(job)]);
-    expect(mocks.zIncrBy).toHaveBeenCalledTimes(1);
+  it('never fails the job because of a scoring error', async () => {
+    mocks.score.mockRejectedValueOnce(new Error('leaderboard still locked'));
+    expect(await processSubmissionJob(job)).toEqual({ verdict: 'AC' });
   });
 
-  it('retries judging after an infrastructure failure, and scores once', async () => {
+  it('retries judging after an infrastructure failure', async () => {
     mocks.judge.mockRejectedValueOnce(new Error('docker down'));
     await expect(processSubmissionJob(job)).rejects.toThrow('docker down');
     expect(mocks.submission.status).toBe('running');
+    expect(mocks.score).not.toHaveBeenCalled();
     await processSubmissionJob(job);
     expect(mocks.submission.status).toBe('AC');
-    expect(mocks.zIncrBy).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a saved verdict and only repeats the later steps', async () => {
+  it('keeps a saved verdict and only repeats the later steps, scoring included', async () => {
     mocks.publish.mockRejectedValueOnce(new Error('redis down'));
     await expect(processSubmissionJob(job)).rejects.toThrow('redis down');
+    expect(mocks.score).not.toHaveBeenCalled();
     mocks.judge.mockResolvedValue({ verdict: 'TLE' });
     expect(await processSubmissionJob(job)).toEqual({ verdict: 'AC' });
     expect(mocks.judge).toHaveBeenCalledTimes(1);
-    expect(mocks.zIncrBy).toHaveBeenCalledTimes(1);
+    expect(mocks.score).toHaveBeenCalledTimes(1);
   });
 });
 

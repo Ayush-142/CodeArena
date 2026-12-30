@@ -1,19 +1,6 @@
-import { describe, it, expect, vi } from 'vitest';
-
-// rebuild.ts imports redis/client.ts, which connects to Redis (and reads required env vars)
-// as a top-level side effect on import — mock it so importing scoreGroup/packScore/unpackScore
-// (all pure, no I/O) doesn't require live infra or a populated .env. This is what keeps this
-// suite runnable in CI with zero services.
-vi.mock('../redis/client.js', () => ({ redisClient: {} }));
-// Phase 6: rebuild.ts now also imports config/env.ts (throws on missing JWT_SECRET/
-// GEMINI_API_KEY/etc. as a module-load side effect — same class of problem the mock
-// above already exists to avoid) and queue.ts (constructs real ioredis-backed BullMQ
-// Queue instances, which would otherwise start background reconnect attempts against
-// a Redis this suite never starts). Both mocked for the same "no live infra" reason.
-vi.mock('../config/env.js', () => ({ env: { integrityAnalysisEnabled: false } }));
-vi.mock('../queue.js', () => ({ integrityQueue: { add: vi.fn() } }));
-
-const { scoreGroup, packScore, unpackScore } = await import('./rebuild.js');
+import { readFileSync } from 'node:fs';
+import { describe, it, expect } from 'vitest';
+import { packScore, scoreGroup, scoreUser, unpackScore } from './leaderboard.js';
 
 const startAt = new Date('2026-01-01T00:00:00.000Z');
 function at(minutesAfterStart: number): Date {
@@ -81,7 +68,7 @@ describe('packScore / unpackScore', () => {
   });
 
   it('regression: Math.ceil (not Math.floor) recovers solvedCount for a 1-solve/20-penalty score', () => {
-    // Documented in rebuild.ts's own comment: a real score of 9999980 must decode to
+    // Documented in unpackScore's own comment: a real score of 9999980 must decode to
     // 1 solve / 20 penalty, not floor to 0 solves.
     const score = 9_999_980;
     expect(unpackScore(score)).toEqual({ solvedCount: 1, penaltyMinutes: 20 });
@@ -90,5 +77,47 @@ describe('packScore / unpackScore', () => {
   it('round-trips solvedCount 0', () => {
     const score = packScore(0, 0);
     expect(unpackScore(score)).toEqual({ solvedCount: 0, penaltyMinutes: 0 });
+  });
+});
+
+describe('scoreUser', () => {
+  let nextId = 0;
+  const sub = (problemId: string, status: string, minute: number, _id = String(nextId++)) => ({
+    _id,
+    problemId,
+    status,
+    createdAt: at(minute),
+  });
+
+  it('adds up problems, with 20 minutes per wrong attempt before the first AC', () => {
+    const standing = scoreUser([sub('a', 'WA', 5), sub('a', 'AC', 10), sub('b', 'AC', 30), sub('c', 'RE', 40)], startAt);
+    expect(standing).toMatchObject({ solvedCount: 2, penaltyMinutes: 60 });
+    expect(standing!.cells).toHaveLength(3);
+  });
+
+  it('gives the same result whatever order the submissions come in', () => {
+    const subs = [sub('a', 'WA', 5), sub('a', 'AC', 10), sub('a', 'AC', 12), sub('a', 'WA', 11), sub('b', 'TLE', 1)];
+    const expected = { solvedCount: 1, penaltyMinutes: 30 };
+    expect(scoreUser(subs, startAt)).toMatchObject(expected);
+    expect(scoreUser([...subs].reverse(), startAt)).toMatchObject(expected);
+  });
+
+  it('settles equal timestamps by _id', () => {
+    const subs = [sub('a', 'AC', 5, '2'), sub('a', 'WA', 5, '1')];
+    expect(scoreUser(subs, startAt)).toMatchObject({ solvedCount: 1, penaltyMinutes: 25 });
+    expect(scoreUser([...subs].reverse(), startAt)).toMatchObject({ solvedCount: 1, penaltyMinutes: 25 });
+  });
+
+  it('keeps a user with only wrong attempts, and leaves out one with nothing that counts', () => {
+    expect(scoreUser([sub('a', 'WA', 5)], startAt)).toMatchObject({ solvedCount: 0, penaltyMinutes: 0 });
+    expect(scoreUser([sub('a', 'CE', 5), sub('b', 'queued', 6), sub('b', 'running', 7)], startAt)).toBeNull();
+    expect(scoreUser([], startAt)).toBeNull();
+  });
+});
+
+describe('leaderboard.ts', () => {
+  it('is identical in the api and the worker', () => {
+    const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    expect(read('../../../worker/src/leaderboard.ts')).toBe(read('./leaderboard.ts'));
   });
 });

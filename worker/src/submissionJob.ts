@@ -82,9 +82,9 @@ async function judgeSubmission(job: Pick<Job<SubmissionJobData>, 'data' | 'times
   }
 
   // Contest scoring must never fail the judge job — a scoring bug shouldn't cause BullMQ to
-  // retry something that already has a verdict. Scoring claims each submission at most once
-  // (contestScored, scoring.ts), so a repeat of this job can't score it twice. Any missed
-  // increment self-heals at the next leaderboard rebuild/finalization.
+  // retry something that already has a verdict. It recalculates the user's whole score, so a
+  // repeat of this job can't score it twice, and after an error the next read of the leaderboard
+  // rebuilds it from MongoDB.
   try {
     await timeStep('scoring', () => scoreContestSubmission(submission));
   } catch (err) {

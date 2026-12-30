@@ -12,6 +12,7 @@ import { Submission } from '../models/Submission.js';
 import { Problem } from '../models/Problem.js';
 import { User } from '../models/User.js';
 import { redisClient } from '../redis/client.js';
+import { invalidateBoard } from '../contests/leaderboard.js';
 
 // Deliberately duplicated from seed.ts's own LIVE_DEMO_CONTEST_SLUG constant rather than
 // imported — seed.ts's last line is a top-level `await main()` that seeds the ENTIRE demo
@@ -51,12 +52,9 @@ async function main(): Promise<void> {
     { $set: { startAt, endAt, isFinalized: false, finalStandings: [], registeredUserIds: [] } },
   );
 
-  // The live leaderboard is a Redis ZSET (lb:{contestId}), updated only by ZINCRBY on each AC
-  // (worker/src/scoring.ts) — deleting the underlying Submissions/Users above does nothing to
-  // it, so without this, a fresh run's leaderboard would still show stale scores for bot
-  // accounts that no longer exist. Safe to drop unconditionally: it's a cache, reconstructible
-  // from MongoDB (ARCHITECTURE.md §7), and this contest has no submissions left to rebuild from.
-  await redisClient.del(`lb:${contest._id.toString()}`);
+  // The live leaderboard is a cache in Redis that only changes with a verdict, so deleting the
+  // submissions above does nothing to it. The next read rebuilds it from what is left in MongoDB.
+  await invalidateBoard(redisClient, contest._id.toString());
 
   // Finalizing a previous demo run flips these problems isPublished:true (tryFinalizeContest,
   // api/src/contests/rebuild.ts). Undone here, or a second consecutive demo run would start

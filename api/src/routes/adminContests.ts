@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 import { Contest } from '../models/Contest.js';
 import { Problem } from '../models/Problem.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
+import { redisClient } from '../redis/client.js';
+import { invalidateBoard } from '../contests/leaderboard.js';
 import { AppError, asyncHandler, isMongoDuplicateKeyError } from '../middleware/errors.js';
 
 export const adminContestsRouter = Router();
@@ -171,6 +173,9 @@ adminContestsRouter.put(
     }
 
     await contest.save();
+    // Which submissions count, and their minutes, depend on the contest's times. Not only when those
+    // changed: if this fails, sending the same request again must still get it done.
+    await invalidateBoard(redisClient, contest._id.toString());
     res.json(contest);
   }),
 );
