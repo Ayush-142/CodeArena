@@ -12,8 +12,9 @@ import {
   computeUserStandingsCells,
 } from '../contests/rebuild.js';
 import { boardKey, unpackScore } from '../contests/leaderboard.js';
-import { buildProblemColumns, readLivePage, type LivePage } from '../contests/livePage.js';
+import { buildProblemColumns, DEFAULT_PAGE_LIMIT, readLivePage, type LivePage } from '../contests/livePage.js';
 import { shareLoad } from '../contests/shareLoad.js';
+import { wholeNumberQuery } from '../validation.js';
 
 export const contestsRouter = Router();
 
@@ -130,7 +131,6 @@ contestsRouter.get(
   }),
 );
 
-const DEFAULT_LEADERBOARD_LIMIT = 50;
 const MAX_LEADERBOARD_LIMIT = 100;
 
 // Concurrent requests share one read. `key` separates reads that started at different moments: a
@@ -145,8 +145,8 @@ contestsRouter.get(
       throw new AppError(400, 'VALIDATION_ERROR', 'invalid id');
     }
     const id = String(req.params.id);
-    const offset = Math.max(0, Number(req.query.offset) || 0);
-    const limit = Math.min(MAX_LEADERBOARD_LIMIT, Math.max(1, Number(req.query.limit) || DEFAULT_LEADERBOARD_LIMIT));
+    const offset = wholeNumberQuery('offset', req.query.offset, 0);
+    const limit = Math.min(MAX_LEADERBOARD_LIMIT, wholeNumberQuery('limit', req.query.limit, DEFAULT_PAGE_LIMIT) || DEFAULT_PAGE_LIMIT);
 
     const now = Date.now();
     const userId = req.user?.userId;

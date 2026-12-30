@@ -375,6 +375,10 @@ untested:** this repo has only been deployed with one API instance. `npm run ver
 sticky sessions are needed, not that this provides them, so test it before relying on it. See the README's
 "Scaling & performance".
 
+**Leaderboard API:** `offset` and `limit` must be whole numbers; anything else now gets a 400 instead of the
+default. Only pages of 50 that start at a multiple of 50 and exist are cached (for 10 s). Scripts that poll
+the leaderboard of a running contest should ask for those: every other page is read from MongoDB each time.
+
 **Verdicts that arrive late:** a contest is finalized the first time its leaderboard is opened after it
 ends. For 10 minutes after the end, finalization waits for submissions that are still being judged. After
 that it goes ahead without them, so a verdict that arrives more than 10 minutes after the contest ends can

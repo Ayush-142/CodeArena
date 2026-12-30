@@ -116,6 +116,7 @@ for the full reasoning and the alternative that was rejected.
 - **A score change costs the same for 10 or 1000 viewers** (§7, §8) — leaderboard updates go out at most
   once a second per contest and API instance, browsers wait a random 0-1 s before refetching, and pages
   of a running contest are cached in Redis under a random version that changes with every board change.
+  Only the default pages of 50 are cached, so requests for odd offsets or limits can't fill Redis.
   The board is checked before a cached page is used, so an outdated one is never shown. With 200 viewers
   and 20 accepted solutions in 2 s: 596 requests instead of 4000, and 64 MongoDB queries instead of 8000.
 - **Hint quota is a four-gate, refundable budget** (§9) — the entire deployed app shares a
@@ -299,7 +300,7 @@ npm run verify:sandbox --workspace worker
 ```
 
 After changing contest scoring, the queue, test files or sockets, check them with two workers and two API
-instances (manual, not part of CI; takes about four minutes). It starts its own MongoDB, Redis and storage on ports
+instances (manual, not part of CI; takes about five minutes). It starts its own MongoDB, Redis and storage on ports
 13001 to 13004 and 13011, needs the judge image, and removes everything afterwards:
 
 ```bash

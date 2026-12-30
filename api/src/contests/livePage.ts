@@ -9,6 +9,8 @@ import { shareLoad } from './shareLoad.js';
 
 const PAGE_TTL_SECONDS = 10;
 
+export const DEFAULT_PAGE_LIMIT = 50;
+
 /** Everything about the page that is the same for every viewer. Never the viewer's own row or the time. */
 export interface LivePage {
   /** The contest's times, in ms. The caller compares them with the clock: a page doesn't expire at endAt. */
@@ -38,11 +40,15 @@ export async function readLivePage(contestId: string, offset: number, limit: num
   // down, final standings must still load: the caller reads those from MongoDB.
   if (!(await boardVersion(redisClient, contestId).catch(() => null))) return null;
   if ((await ensureBoardReady(contestId)) !== 'ready') return null;
-  const version = await boardVersion(redisClient, contestId);
+  const [version, total] = await Promise.all([boardVersion(redisClient, contestId), redisClient.zCard(boardKey(contestId))]);
   if (!version) return null;
 
+  // Only the pages the site itself asks for. Otherwise anyone could fill Redis, which also holds the
+  // queue, by asking for every combination of offset and limit.
+  const cacheable = limit === DEFAULT_PAGE_LIMIT && offset % limit === 0 && offset < total;
   const key = `${boardKey(contestId)}:page:${version}:${offset}:${limit}`;
   return shareLoad(key, async () => {
+    if (!cacheable) return loadPage(contestId, offset, limit);
     const cached = await redisClient.get(key);
     if (cached) return JSON.parse(cached) as LivePage;
     const page = await loadPage(contestId, offset, limit);

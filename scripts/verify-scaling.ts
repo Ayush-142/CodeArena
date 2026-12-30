@@ -2,7 +2,7 @@
 // events. Uses real MongoDB and Redis containers (the isolated stack of scripts/bench), and runs two
 // real API and two real worker processes from source. Not part of CI, which has no infrastructure.
 //
-//   npm run verify:scaling                         everything, about four minutes
+//   npm run verify:scaling                         everything, about five minutes
 //   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, pageCache, fanout, sockets, edits, reconciler,
 //                                                  contestList, judgeOutage, realJudge, testFiles
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
@@ -189,8 +189,9 @@ const allJudged = () =>
 
 interface Row { userId: string; rank: number; solvedCount: number; penaltyMinutes: number }
 
-async function standings(contestId: string, port = API_PORTS[0]): Promise<{ rows: Row[]; isFinalized: boolean }> {
-  const res = await fetch(`http://127.0.0.1:${port}/api/contests/${contestId}/leaderboard?limit=100`);
+/** Up to 100 rows, which isn't cached, or with `limit` '' the default page, which is. */
+async function standings(contestId: string, port = API_PORTS[0], limit = '100'): Promise<{ rows: Row[]; isFinalized: boolean }> {
+  const res = await fetch(`http://127.0.0.1:${port}/api/contests/${contestId}/leaderboard${limit && `?limit=${limit}`}`);
   if (!res.ok) throw new Error(`leaderboard returned ${res.status}: ${await res.text()}`);
   const body = (await res.json()) as { rows: Row[]; isFinalized: boolean };
   const rows = body.rows.map(({ userId, rank, solvedCount, penaltyMinutes }) => ({ userId, rank, solvedCount, penaltyMinutes }));
@@ -395,12 +396,44 @@ async function edit(contest: TestContest, times: { startAt?: number; endAt?: num
   return res.status;
 }
 
+/** Nobody can fill Redis by asking for many different pages. */
+async function pageKeyLimit(): Promise<void> {
+  const contest = await createContest(1);
+  const users = await createUsers(120);
+  await standings(contest.id);
+  await submit(contest, users.map((userId, i) => ({ userId, problem: 0, minute: i, verdict: 'AC' })));
+  await allJudged();
+  const url = `http://127.0.0.1:${API_PORTS[0]}/api/contests/${contest.id}/leaderboard`;
+  const pages = Array.from({ length: 1_000 }, (_, i) => ({ offset: Math.floor(i / 5), limit: [50, 1, 20, 49, 100][i % 5] }));
+  const keysBefore = await redis.dbSize();
+  const pageKeys = new Set<string>();
+  let [wrong, mostNewKeys] = [0, 0];
+  for (let start = 0; start < pages.length; start += 100) {
+    await Promise.all(pages.slice(start, start + 100).map(async ({ offset, limit }) => {
+      const { rows } = (await (await fetch(`${url}?offset=${offset}&limit=${limit}`)).json()) as { rows: Row[] };
+      const expected = users.slice(offset, offset + limit).map((userId, i) => `${offset + i + 1} ${userId}`);
+      if (!isDeepStrictEqual(rows.map((row) => `${row.rank} ${row.userId}`), expected)) wrong++;
+    }));
+    // After every batch, since pages expire after 10 s.
+    for (const key of await redis.keys(`lb:${contest.id}:page:*`)) pageKeys.add(key.split(':').slice(-2).join(':'));
+    mostNewKeys = Math.max(mostNewKeys, await redis.dbSize() - keysBefore);
+  }
+  check('1000 different offsets and limits: every page is right, and only the 3 standard ones are stored in Redis',
+    wrong === 0 && isDeepStrictEqual([...pageKeys].sort(), ['0:50', '100:50', '50:50']) && mostNewKeys <= 3, { wrong, pageKeys: pageKeys.size, mostNewKeys });
+
+  const status = async (query: string) => (await fetch(`${url}?${query}`)).status;
+  const bad = ['offset=1.5', 'offset=-1', 'offset=abc', 'offset=', 'limit=2.5', 'limit=1e1', 'limit=-5', 'limit=5&limit=6'];
+  const statuses = await Promise.all(bad.map(status));
+  check("offset or limit that isn't a whole number: 400", statuses.every((code) => code === 400), statuses);
+}
+
 /** Pages of the leaderboard stay in Redis for some seconds. None may be used after a change. */
 async function pageCache(): Promise<void> {
+  await pageKeyLimit();
   const contest = await createContest(2);
   const [first, second] = await createUsers(2);
   const show = async (port: number) => {
-    const { rows, isFinalized } = await standings(contest.id, port);
+    const { rows, isFinalized } = await standings(contest.id, port, '');
     return `${rows.map((row) => `${row.userId === first ? 'first' : 'second'} ${row.solvedCount}/${row.penaltyMinutes}`).join(', ')}${isFinalized ? ' final' : ''}`;
   };
   const both = async () => [await show(API_PORTS[0]), await show(API_PORTS[1])];
