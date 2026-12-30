@@ -1,9 +1,9 @@
-// Checks that several workers and API instances together stay correct: contest scoring.
-// Uses real MongoDB and Redis containers (the isolated stack of scripts/bench), and runs two
+// Checks that several workers and API instances together stay correct: contest scoring and socket
+// events. Uses real MongoDB and Redis containers (the isolated stack of scripts/bench), and runs two
 // real API and two real worker processes from source. Not part of CI, which has no infrastructure.
 //
 //   npm run verify:scaling                         everything, about a minute
-//   npm run verify:scaling -- --only=scoring       or: races, flush, realJudge
+//   npm run verify:scaling -- --only=scoring       or: races, flush, sockets, realJudge
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
 //
 // Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge, which needs
@@ -11,10 +11,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import mongoose from 'mongoose';
+import type { Socket } from 'socket.io-client';
 import { Contest } from '../api/src/models/Contest.js';
 import { Problem } from '../api/src/models/Problem.js';
 import { Submission } from '../api/src/models/Submission.js';
@@ -326,6 +328,62 @@ async function flush(): Promise<void> {
   });
 }
 
+async function sockets(): Promise<void> {
+  // Resolved from the api workspace, which is where these are dependencies.
+  const require = createRequire(join(ROOT, 'api/package.json'));
+  const { io } = require('socket.io-client') as typeof import('socket.io-client');
+  const jwt = require('jsonwebtoken') as { sign(payload: object, secret: string): string };
+  const contest = await createContest(1);
+  const [userId, other] = await createUsers(2);
+  const events = ['verdict', 'leaderboard:update', 'contest:announcement', 'hint:chunk', 'hint:done', 'hint:error', 'run:result'];
+  const connect = async (port: number, id: string) => {
+    const cookie = `token=${jwt.sign({ userId: id, handle: 'h', isAdmin: false }, JWT_SECRET)}`;
+    const socket: Socket = io(`http://127.0.0.1:${port}`, { extraHeaders: { cookie }, transports: ['websocket'], forceNew: true });
+    const received: Record<string, unknown[]> = Object.fromEntries(events.map((e) => [e, []]));
+    for (const event of events) socket.on(event, (payload: unknown) => received[event].push(payload));
+    await new Promise<void>((done, fail) => {
+      socket.once('connect', done);
+      socket.once('connect_error', fail);
+    });
+    socket.emit('contest:join', { contestId: contest.id });
+    return { socket, received };
+  };
+  const mine = await Promise.all(API_PORTS.map((port) => connect(port, userId)));
+  const stranger = await connect(API_PORTS[0], other);
+  await sleep(300); // contest:join has no acknowledgement
+
+  try {
+    const publish = (channel: string, message: object) => redis.publish(channel, JSON.stringify(message));
+    const hint = { userId, submissionId: 's1', level: 1 };
+    const text = ['Think ', 'about ', 'the ', 'empty ', 'case.'];
+    for (const chunk of text) await publish('ch:hints', { ...hint, type: 'chunk', chunk });
+    await publish('ch:hints', { ...hint, type: 'done' });
+    await publish('ch:hints', { ...hint, type: 'error' });
+    await publish('ch:run', { userId, runId: 'r1' });
+    // The verdict and the leaderboard update of a real judged submission, then a finalization.
+    await submit(contest, [{ userId, problem: 0, minute: 1, verdict: 'AC' }]);
+    await allJudged();
+    await finalStandings(contest);
+    await sleep(500); // long enough for a duplicate to arrive
+
+    const counts = (client: typeof stranger) => events.map((e) => `${e} ${client.received[e].length}`).join(', ');
+    // Two updates are right here: one for the score, one for the finalization.
+    const expected = 'verdict 1, leaderboard:update 2, contest:announcement 1, hint:chunk 5, hint:done 1, hint:error 1, run:result 1';
+    mine.forEach((client, i) => check(`API ${i + 1}: every event arrives exactly once`, counts(client) === expected, counts(client)));
+    const streamed = mine.map((c) => (c.received['hint:chunk'] as { chunk: string }[]).map((e) => e.chunk).join(''));
+    check('streamed hint text is not repeated', streamed.every((s) => s === text.join('')), streamed);
+    const others = 'verdict 0, leaderboard:update 2, contest:announcement 1, hint:chunk 0, hint:done 0, hint:error 0, run:result 0';
+    const poll = (port: number, sid = '') =>
+      fetch(`http://127.0.0.1:${port}/socket.io/?EIO=4&transport=polling${sid && `&sid=${sid}`}`).then((res) => res.text());
+    const session = JSON.parse((await poll(API_PORTS[0])).slice(1)) as { sid: string };
+    const answer = await poll(API_PORTS[1], session.sid);
+    check('polling session is unknown to the other API, so sticky sessions are needed', /Session ID unknown/.test(answer), answer);
+    check("another user gets only the contest's events", counts(stranger) === others, counts(stranger));
+  } finally {
+    for (const { socket } of [...mine, stranger]) socket.disconnect();
+  }
+}
+
 /** The race again with real compiling and running, on fewer rounds. */
 async function realJudge(): Promise<void> {
   const contest = await createContest(1);
@@ -347,7 +405,7 @@ async function realJudge(): Promise<void> {
 
 async function main(): Promise<void> {
   const only = arg('only')?.split(',');
-  const groups = { races, scoring, flush, realJudge };
+  const groups = { races, scoring, flush, sockets, realJudge };
   const unknown = only?.filter((name) => !(name in groups));
   if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
   const wanted = (name: string) => !only || only.includes(name);
@@ -369,9 +427,9 @@ async function main(): Promise<void> {
     API_PORTS.forEach((port, i) => start(`api${i + 1}`, 'api/src/index.ts', { PORT: String(port) }));
     await Promise.all(API_PORTS.map((port) => until(`the API on port ${port}`, () =>
       fetch(`http://127.0.0.1:${port}/health`).then((res) => res.ok, () => false), 20_000)));
-    if (['races', 'scoring', 'flush'].some(wanted)) {
+    if (['races', 'scoring', 'flush', 'sockets'].some(wanted)) {
       const workers = await startWorkers(true);
-      for (const group of [races, scoring, flush]) if (wanted(group.name)) await group();
+      for (const group of [races, scoring, flush, sockets]) if (wanted(group.name)) await group();
       await stopAll(workers);
     }
     if (wanted('realJudge')) {

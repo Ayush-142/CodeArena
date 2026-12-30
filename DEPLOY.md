@@ -360,6 +360,11 @@ If you run more than one worker, stop all the old ones before starting any that 
 recalculated contest scores (`worker/src/leaderboard.ts`). Older workers add to a score with `ZINCRBY`,
 which corrupts a live board that newer ones also write to. MongoDB isn't affected.
 
+**More than one API instance:** the load balancer in front of them needs sticky sessions for
+`/socket.io/*`, because Socket.io starts with HTTP long-polling. In the `Caddyfile` that means listing
+the instances in that route's `reverse_proxy` with `lb_policy cookie`. See the README's "Scaling &
+performance".
+
 **Full stop** (keeps volumes — Mongo/Silo/Caddy cert data survive):
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production down

@@ -106,6 +106,8 @@ for the full reasoning and the alternative that was rejected.
   stuff."
 - **Push for speed, pull for correctness** (§8) — every socket event is a "go refetch" nudge; the
   REST response is always the source of truth. A dropped WebSocket message never corrupts state.
+- **Each API instance delivers to its own sockets** (§8) — every instance receives every `ch:*`
+  message from Redis and emits it only to the clients connected to it, so nobody gets an event twice.
 - **Scores are recalculated, not incremented** (§5, §7) — after each contest verdict the worker works
   out that user's whole score from MongoDB and writes it with `ZADD`, under a per-contest Redis lock.
   So the order in which verdicts arrive, parallel workers and repeated jobs can't change the result,
@@ -125,6 +127,13 @@ MongoDB and Redis. That needed work in the code first: scoring used to depend on
 verdicts. `npm run verify:scaling` checks it with two workers and two API instances — see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
 full 10x/100x/beyond story. It was previously deployed on a single Azure B2s VM (2 vCPU / 4GB RAM)
 running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
+
+**Several API instances need sticky sessions.** Socket.io connects with HTTP long-polling before it
+switches to WebSocket, and all requests of one session must reach the same instance; any other one
+answers `400 Session ID unknown`. Configure the load balancer to send each client to the same instance
+(for example by cookie). The alternative is to allow only the `websocket` transport in the frontend,
+which has no fallback where WebSockets are blocked. The production setup in this repo runs one API
+instance, so it needs neither.
 
 ### Before/after: judge worker
 

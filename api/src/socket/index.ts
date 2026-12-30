@@ -107,7 +107,11 @@ export async function initSocket(
     });
   });
 
-  // --- Dedicated 3rd Redis client: app-level subscriber for channel `ch:verdicts`. ---
+  // --- Dedicated 3rd Redis client: app-level subscriber for the `ch:*` channels. ---
+  // Every API instance subscribes, so every instance gets every message, and each one must emit only
+  // to the sockets connected to itself: io.local. A plain io.to(room) goes through the Redis adapter
+  // to all instances, so with N of them every client would get every event N times.
+  //
   // Deliberately separate from adapterPubClient/adapterSubClient above — those two are owned
   // by @socket.io/redis-adapter for its own internal cross-instance broadcast protocol; mixing
   // this app-level subscription onto them would conflate two different concerns, and node-redis
@@ -130,9 +134,9 @@ export async function initSocket(
     }
     const room = `user:${parsed.userId}`;
     // Strip userId — client-facing payload is exactly { submissionId, verdict }. userId is
-    // implied by which room received it; never broadcast, only io.to(room).
+    // implied by which room received it; never broadcast, only sent to that room.
     const payload: VerdictClientEvent = { submissionId: parsed.submissionId, verdict: parsed.verdict };
-    io.to(room).emit('verdict', payload);
+    io.local.to(room).emit('verdict', payload);
     logger.info({ submissionId: parsed.submissionId, room }, '[socket] emitted verdict');
   });
 
@@ -152,11 +156,11 @@ export async function initSocket(
     }
     const room = `contest:${parsed.contestId}`;
     const payload: LeaderboardClientEvent = { contestId: parsed.contestId, finalized: parsed.finalized };
-    io.to(room).emit('leaderboard:update', payload);
+    io.local.to(room).emit('leaderboard:update', payload);
     if (parsed.finalized) {
       // Only contest:announcement producer in this phase — no admin-authored
       // announcement endpoint exists (not in ARCHITECTURE.md's API surface).
-      io.to(room).emit('contest:announcement', {
+      io.local.to(room).emit('contest:announcement', {
         contestId: parsed.contestId,
         message: 'Contest finalized — final standings are posted.',
       });
@@ -181,11 +185,11 @@ export async function initSocket(
     const room = `user:${parsed.userId}`;
     if (parsed.type === 'chunk') {
       const payload: HintClientEvent = { submissionId: parsed.submissionId, level: parsed.level, chunk: parsed.chunk };
-      io.to(room).emit('hint:chunk', payload);
+      io.local.to(room).emit('hint:chunk', payload);
     } else if (parsed.type === 'done') {
-      io.to(room).emit('hint:done', { submissionId: parsed.submissionId, level: parsed.level });
+      io.local.to(room).emit('hint:done', { submissionId: parsed.submissionId, level: parsed.level });
     } else {
-      io.to(room).emit('hint:error', { submissionId: parsed.submissionId, level: parsed.level });
+      io.local.to(room).emit('hint:error', { submissionId: parsed.submissionId, level: parsed.level });
     }
   });
 
@@ -206,7 +210,7 @@ export async function initSocket(
     }
     const room = `user:${parsed.userId}`;
     const payload: RunClientEvent = { runId: parsed.runId };
-    io.to(room).emit('run:result', payload);
+    io.local.to(room).emit('run:result', payload);
     logger.info({ runId: parsed.runId, room }, '[socket] emitted run:result');
   });
 
