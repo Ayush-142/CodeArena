@@ -11,8 +11,8 @@ import { Problem } from '../models/Problem.js';
 import { User } from '../models/User.js';
 import { Contest } from '../models/Contest.js';
 import { Submission } from '../models/Submission.js';
-import { backfillFinalStandingsCells } from '../contests/rebuild.js';
 import { s3, BUCKET, ensureBucket } from '../storage.js';
+import { redisConnected, runScript } from './runScript.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROBLEMS_DIR = join(__dirname, '../../../problems');
@@ -168,7 +168,10 @@ const SKILL_PROFILES: Record<string, { solveProb: number; wrongBefore: number }>
 // Reuses square-number/sum-of-n-numbers/max-subarray-sum (already public practice problems) —
 // a *finalized* contest's problems are supposed to be public (that's what finalization does in
 // the real flow), so no isPublished juggling is needed here, unlike the live contest below.
-async function seedPastContest(userIds: Record<string, mongoose.Types.ObjectId>): Promise<void> {
+async function seedPastContest(
+  userIds: Record<string, mongoose.Types.ObjectId>,
+  backfillFinalStandingsCells: (contestId: string) => Promise<unknown>,
+): Promise<void> {
   const problems = await Problem.find({ slug: { $in: PAST_CONTEST_PROBLEM_SLUGS } })
     .select('_id slug')
     .lean();
@@ -314,7 +317,23 @@ async function seedLiveDemoContest(): Promise<void> {
   console.log(`seeded live demo contest "${LIVE_DEMO_CONTEST_SLUG}" (isFinalized=${contest.isFinalized})`);
 }
 
+const closers: (() => Promise<unknown>)[] = [() => mongoose.disconnect(), async () => s3.destroy()];
+
+// contests/rebuild.js connects to Redis while it is being imported, and that import never
+// settles if Redis is unreachable. Loading it here rather than with a static import lets the
+// script report that and exit instead of hanging before main() even starts.
+async function loadRebuild(): Promise<typeof import('../contests/rebuild.js')> {
+  const rebuild = await redisConnected(import('../contests/rebuild.js'));
+  const [{ redisClient }, { closeQueues }] = await Promise.all([
+    import('../redis/client.js'),
+    import('../queue.js'),
+  ]);
+  closers.push(() => redisClient.quit(), closeQueues);
+  return rebuild;
+}
+
 async function main(): Promise<void> {
+  const { backfillFinalStandingsCells } = await loadRebuild();
   await mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/codearena');
   await ensureBucket();
 
@@ -327,10 +346,8 @@ async function main(): Promise<void> {
   }
 
   const userIds = await seedUsers();
-  await seedPastContest(userIds);
+  await seedPastContest(userIds, backfillFinalStandingsCells);
   await seedLiveDemoContest();
-
-  await mongoose.disconnect();
 }
 
-await main();
+await runScript(main, closers);

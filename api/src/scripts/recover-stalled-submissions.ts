@@ -23,11 +23,14 @@
 import 'dotenv/config'; // MUST be first — same ESM import-hoisting reason as seed.ts.
 import mongoose from 'mongoose';
 import { Submission } from '../models/Submission.js';
-import { submissionsQueue } from '../queue.js';
+import { closeQueues, submissionsQueue } from '../queue.js';
+import { redisConnected, runScript } from './runScript.js';
 
 const STALE_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes — see the file header for why this is safe
 
 async function main(): Promise<void> {
+  // Checked first: add() below would otherwise wait forever if Redis is still down.
+  await redisConnected(submissionsQueue.waitUntilReady());
   await mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/codearena');
 
   const staleCutoff = new Date(Date.now() - STALE_THRESHOLD_MS);
@@ -41,8 +44,6 @@ async function main(): Promise<void> {
     await submissionsQueue.add('judge', { submissionId: sub._id.toString() });
     console.log(`  re-enqueued ${sub._id.toString()} (queued since ${sub.createdAt.toISOString()})`);
   }
-
-  await mongoose.disconnect();
 }
 
-await main();
+await runScript(main, [closeQueues, () => mongoose.disconnect()]);

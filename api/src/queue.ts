@@ -65,3 +65,8 @@ export const integrityQueue = new Queue<IntegrityJobData>('integrity', {
     backoff: { type: 'exponential', delay: 5_000 },
   },
 });
+
+/** For one-off scripts: importing this module opens a connection per queue, used or not. */
+export async function closeQueues(): Promise<void> {
+  await Promise.all([submissionsQueue.close(), runsQueue.close(), integrityQueue.close()]);
+}
