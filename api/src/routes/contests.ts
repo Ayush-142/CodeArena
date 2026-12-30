@@ -30,11 +30,13 @@ const PROBLEM_DETAIL_FIELDS = 'slug title statementMd difficulty tags timeLimitM
 contestsRouter.get(
   '/',
   asyncHandler(async (req, res) => {
-    const contests = await Contest.find({})
-      .sort({ startAt: 1 })
-      .select('title slug startAt endAt problemIds registeredUserIds')
-      .lean();
     const userId = req.user?.userId;
+    // The user's contests are found inside MongoDB, instead of loading everyone's registrations here.
+    const [contests, registered] = await Promise.all([
+      Contest.find({}).sort({ startAt: 1 }).select('title slug startAt endAt problemIds').lean(),
+      userId ? Contest.find({ registeredUserIds: userId }).select('_id').lean() : [],
+    ]);
+    const registeredIds = new Set(registered.map((c) => c._id.toString()));
 
     res.json({
       serverTime: Date.now(),
@@ -45,7 +47,7 @@ contestsRouter.get(
         startAt: c.startAt,
         endAt: c.endAt,
         problemCount: c.problemIds.length,
-        isRegistered: userId ? c.registeredUserIds.some((rid) => rid.toString() === userId) : false,
+        isRegistered: registeredIds.has(c._id.toString()),
       })),
     });
   }),

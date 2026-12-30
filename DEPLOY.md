@@ -364,6 +364,10 @@ If `worker/.env.production` sets `COMPILE_TIMEOUT_MS`, remove it before redeploy
 startup while it is set. `COMPILE_CPU_LIMIT_SECONDS` (default 20) and `COMPILE_WALL_LIMIT_MS` (default
 60000) replace it, and the defaults are usually right.
 
+After upgrading from a version without test-file hashes, run the seed command from B8 again. It stores a
+SHA-256 for each test file, with which the worker checks its copy and no longer asks storage about every
+file. Problems without hashes keep working as before.
+
 **More than one API instance:** the load balancer in front of them needs sticky sessions for
 `/socket.io/*`, because Socket.io starts with HTTP long-polling. In the `Caddyfile` that means listing
 the instances in that route's `reverse_proxy` with `lb_policy cookie`. **This Caddy configuration is

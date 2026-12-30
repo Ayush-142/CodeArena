@@ -4,13 +4,13 @@
 //
 //   npm run verify:scaling                         everything, about four minutes
 //   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, pageCache, fanout, sockets, edits, reconciler,
-//                                                  realJudge
+//                                                  contestList, realJudge, testFiles
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
 //
-// Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge, which needs
-// the judge image. Only judging: the queue, the job, the verdict and the scoring are the real code.
+// Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge and
+// testFiles, which need the judge image. Only judging: the queue, the job, the verdict and the scoring are the real code.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isDeepStrictEqual } from 'node:util';
@@ -33,6 +33,9 @@ const REDIS_PORT = 13002;
 const API_PORTS = [13001, 13011];
 const REDIS_URL = `redis://127.0.0.1:${REDIS_PORT}`;
 const MONGO_URI = `mongodb://127.0.0.1:${REDIS_PORT + 1}/codearena`;
+const STORAGE = {
+  MINIO_ENDPOINT: `http://127.0.0.1:${REDIS_PORT + 2}`, MINIO_ACCESS_KEY: 'minioadmin', MINIO_SECRET_KEY: 'minioadmin', MINIO_BUCKET: 'codearena',
+};
 const JWT_SECRET = randomBytes(32).toString('hex');
 const CODE = resolve(arg('code') ?? ROOT);
 const MINUTE = 60_000;
@@ -70,7 +73,7 @@ function start(name: string, entry: string, env: NodeJS.ProcessEnv, preload: str
     cwd: workDir,
     env: {
       PATH: process.env.PATH, HOME: process.env.HOME, DOCKER_HOST: process.env.DOCKER_HOST,
-      NODE_ENV: 'production', MONGO_URI, REDIS_URL, JWT_SECRET, GEMINI_API_KEY: 'unused', ...env,
+      NODE_ENV: 'production', MONGO_URI, REDIS_URL, JWT_SECRET, GEMINI_API_KEY: 'unused', ...STORAGE, ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -806,6 +809,75 @@ async function reconciler(): Promise<void> {
   check('submission that crashes its worker every time ends as JE, not in an endless loop', status === 'JE3' && settled <= 9, { status, crashes: settled });
 }
 
+/** The contest list finds the user's registrations without loading everyone's. */
+async function contestList(): Promise<void> {
+  const [mine, other] = [await createContest(1), await createContest(1)];
+  const [userId, ...others] = await createUsers(300);
+  await Contest.updateOne({ _id: mine.id }, { $set: { registeredUserIds: [userId, ...others] } });
+  await Contest.updateOne({ _id: other.id }, { $set: { registeredUserIds: others } });
+  const registeredFor = async (headers: Record<string, string>) => {
+    const res = await fetch(`http://127.0.0.1:${API_PORTS[0]}/api/contests`, { headers });
+    const { contests } = (await res.json()) as { contests: { _id: string; isRegistered: boolean }[] };
+    return [mine, other].map(({ id }) => contests.find(({ _id }) => _id === id)?.isRegistered);
+  };
+  const got = [await registeredFor({ cookie: cookieOf(userId) }), await registeredFor({})];
+  check('contest list: registered only where the user is, and nowhere when logged out',
+    isDeepStrictEqual(got, [[true, false], [false, false]]), got);
+}
+
+/** Test files from real storage: with hashes, without them, and with one that doesn't match. */
+async function testFiles(): Promise<void> {
+  const { PutObjectCommand } = await import('@aws-sdk/client-s3');
+  const { s3, BUCKET, ensureBucket } = await import('../api/src/storage.js');
+  await ensureBucket();
+  const put = (Key: string, Body: string) => s3.send(new PutObjectCommand({ Bucket: BUCKET, Key, Body }));
+  const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+  const createProblem = async (input: string, output: string, withHashes: boolean, storedOutput = output) => {
+    const hashes = withHashes ? { inputSha256: sha256(input), outputSha256: sha256(output) } : {};
+    const slug = randomUUID();
+    const testcase = { key: '01', inputKey: `${slug}/01.in`, outputKey: `${slug}/01.out`, ...hashes };
+    await put(testcase.inputKey, input);
+    await put(testcase.outputKey, storedOutput);
+    const problem = await Problem.create({ slug, title: 't', statementMd: 's', difficulty: 'easy', timeLimitMs: 1000, memoryLimitMb: 256, testcases: [testcase] });
+    return { id: problem.id as string, outputKey: testcase.outputKey };
+  };
+  const hashed = await createProblem('20 22\n', '42\n', true);
+  const plain = await createProblem('20 22\n', '42\n', false);
+  // Its own contents: a file with the hash of one that is cached already would not be downloaded.
+  const wrong = await createProblem('1 2\n', '3\n', true, '4\n');
+  const [userId] = await createUsers(1);
+  const judge = async (problemId: string, attempts = 1) => {
+    const submission = await Submission.create({
+      userId, problemId, language: 'cpp', idempotencyKey: randomUUID(),
+      code: '#include <iostream>\nint main() { int a, b; std::cin >> a >> b; std::cout << a + b; }',
+    });
+    await queue.submissionsQueue.add('judge', { submissionId: submission.id }, { jobId: submission.id, attempts });
+    await allJudged();
+    return submission.id as string;
+  };
+  const result = async (id: string) => {
+    const { status, failedRounds } = await Submission.findById(id).orFail();
+    return `${status}, ${failedRounds} failed`;
+  };
+  try {
+    const results = [];
+    for (const { id } of [hashed, plain, hashed, plain]) results.push(await result(await judge(id)));
+    check('test files with and without stored hashes, first downloaded and then cached: AC', results.every((r) => r === 'AC, 0 failed'), results);
+
+    const failed = await judge(wrong.id);
+    const mismatch = await until('the failure to be counted', async () => {
+      const text = await result(failed);
+      return text.startsWith('queued') && text;
+    });
+    await put(wrong.outputKey, '3\n');
+    const repaired = await result(await judge(wrong.id));
+    check("test file that doesn't match its hash: a judge failure, never a verdict, and fine once the file is right",
+      mismatch === 'queued, 1 failed' && repaired === 'AC, 0 failed', { mismatch, repaired });
+  } finally {
+    s3.destroy();
+  }
+}
+
 /** The race again with real compiling and running, on fewer rounds. */
 async function realJudge(): Promise<void> {
   const contest = await createContest(1);
@@ -827,7 +899,7 @@ async function realJudge(): Promise<void> {
 
 async function main(): Promise<void> {
   const only = arg('only')?.split(',');
-  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, reconciler, realJudge };
+  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, contestList, reconciler, realJudge, testFiles };
   const unknown = only?.filter((name) => !(name in groups));
   if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
   const wanted = (name: string) => !only || only.includes(name);
@@ -839,8 +911,8 @@ async function main(): Promise<void> {
   let ok = false;
   try {
     log(`starting MongoDB, Redis, 2 APIs and 2 workers${CODE === ROOT ? '' : ` from ${CODE}`}...`);
-    await compose('up', '-d', '--wait', 'mongo', 'redis');
-    Object.assign(process.env, { REDIS_URL, JWT_SECRET, GEMINI_API_KEY: 'unused', INTEGRITY_ANALYSIS_ENABLED: 'false', LOG_LEVEL: 'error' });
+    await compose('up', '-d', '--wait', 'mongo', 'redis', ...(wanted('testFiles') ? ['minio'] : []));
+    Object.assign(process.env, { ...STORAGE, REDIS_URL, JWT_SECRET, GEMINI_API_KEY: 'unused', INTEGRITY_ANALYSIS_ENABLED: 'false', LOG_LEVEL: 'error' });
     await mongoose.connect(MONGO_URI);
     await Promise.all([Contest, Problem, Submission, User].map((model) => (model as typeof Contest).init()));
     queue = await import('../api/src/queue.js');
@@ -849,7 +921,7 @@ async function main(): Promise<void> {
     // Large enough for the fan-out check; the default of 1 MB would drop the oldest entries.
     await mongoose.connection.db!.createCollection('system.profile', { capped: true, size: 128 * 1024 * 1024 });
     let apis = await startApis();
-    const fakeJudged = [races, scoring, flush, lostLock, pageCache, fanout, sockets, edits];
+    const fakeJudged = [races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, contestList];
     if (fakeJudged.some((group) => wanted(group.name))) {
       const workers = await startWorkers(true);
       for (const group of fakeJudged) if (wanted(group.name)) await group();
@@ -860,9 +932,10 @@ async function main(): Promise<void> {
       apis = await startApis({ RECONCILE_INTERVAL_MS: String(RECONCILE_MS) });
       await reconciler();
     }
-    if (wanted('realJudge')) {
+    if (wanted('realJudge') || wanted('testFiles')) {
       const workers = await startWorkers(false);
-      await realJudge();
+      if (wanted('realJudge')) await realJudge();
+      if (wanted('testFiles')) await testFiles();
       await stopAll(workers);
     }
     ok = failures === 0;

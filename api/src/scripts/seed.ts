@@ -1,6 +1,7 @@
 import 'dotenv/config'; // MUST be first: contests/rebuild.js transitively imports config/env.js,
 // which reads process.env at module-eval time — ESM hoists all static imports before any of
 // this file's own top-level code runs, so a later `dotenv.config()` call is too late.
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +53,13 @@ function listPairIndices(dir: string): string[] {
   return sorted;
 }
 
+/** Returns the file's SHA-256, by which the worker caches and checks it (worker/src/testcases.ts). */
+async function uploadTestFile(key: string, path: string): Promise<string> {
+  const content = readFileSync(path);
+  await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: content }));
+  return createHash('sha256').update(content).digest('hex');
+}
+
 async function seedProblem(slug: string): Promise<void> {
   const dir = join(PROBLEMS_DIR, slug);
   const config: Config = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
@@ -75,21 +83,11 @@ async function seedProblem(slug: string): Promise<void> {
   for (const idx of testIndices) {
     const inputKey = `problems/${slug}/tests/${idx}.in`;
     const outputKey = `problems/${slug}/tests/${idx}.out`;
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: BUCKET,
-        Key: inputKey,
-        Body: readFileSync(join(testsDir, `${idx}.in`)),
-      }),
-    );
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: BUCKET,
-        Key: outputKey,
-        Body: readFileSync(join(testsDir, `${idx}.out`)),
-      }),
-    );
-    testcases.push({ key: idx, inputKey, outputKey });
+    const [inputSha256, outputSha256] = [
+      await uploadTestFile(inputKey, join(testsDir, `${idx}.in`)),
+      await uploadTestFile(outputKey, join(testsDir, `${idx}.out`)),
+    ];
+    testcases.push({ key: idx, inputKey, outputKey, inputSha256, outputSha256 });
   }
 
   await Problem.findOneAndUpdate(

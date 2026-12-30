@@ -217,9 +217,11 @@ async function seedSyntheticProblem(): Promise<void> {
     const n = i ** 4 + i;
     const key = String(i + 1).padStart(2, '0');
     const [inputKey, outputKey] = ['in', 'out'].map((ext) => `problems/${SYNTHETIC_SLUG}/tests/${key}.${ext}`);
-    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: inputKey, Body: `${n}\n` }));
-    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: outputKey, Body: `${isPrime(n) ? 'YES' : 'NO'}\n` }));
-    testcases.push({ key, inputKey, outputKey });
+    const [input, output] = [`${n}\n`, `${isPrime(n) ? 'YES' : 'NO'}\n`];
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: inputKey, Body: input }));
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: outputKey, Body: output }));
+    const [inputSha256, outputSha256] = [input, output].map((text) => createHash('sha256').update(text).digest('hex'));
+    testcases.push({ key, inputKey, outputKey, inputSha256, outputSha256 }); // like seed.ts
   }
   s3.destroy();
   await Problem.create({

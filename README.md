@@ -131,6 +131,10 @@ for the full reasoning and the alternative that was rejected.
   rounds, or keeps crashing the worker, the submission gets `JE` ("Judge error, not your fault"), which
   never counts in a contest.
 
+- **Test files are cached by content** (§6) — seeding stores each file's SHA-256 in the problem. The
+  worker keeps files on disk under that hash and checks them after download, so a judged submission needs
+  no storage request, and a wrong file is a retried judge failure, never a wrong verdict.
+
 ## Scaling & performance
 
 Workers and API instances can be added without code changes, because everything they share is in
@@ -293,8 +297,8 @@ five minutes and needs only the judge image, no Mongo/Redis/storage):
 npm run verify:sandbox --workspace worker
 ```
 
-After changing contest scoring, the queue or sockets, check them with two workers and two API
-instances (manual, not part of CI; takes about four minutes). It starts its own MongoDB and Redis on ports
+After changing contest scoring, the queue, test files or sockets, check them with two workers and two API
+instances (manual, not part of CI; takes about four minutes). It starts its own MongoDB, Redis and storage on ports
 13001 to 13004 and 13011, needs the judge image, and removes everything afterwards:
 
 ```bash
