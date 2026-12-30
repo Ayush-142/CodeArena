@@ -5,8 +5,8 @@ verdict pipeline, ICPC-style contests, and a graduated AI hint system that reads
 failing code. Built as a portfolio project; see [ARCHITECTURE.md](ARCHITECTURE.md) for the full
 design rationale behind every decision below.
 
-**Live demo:** https://changeme.duckdns.org _(update once deployed — see [DEPLOY.md](DEPLOY.md))_
-**Design system:** https://changeme.duckdns.org/styleguide
+There is no live demo at the moment: the Azure VM it ran on is gone. See
+[Run it locally](#run-it-locally).
 
 ---
 
@@ -117,19 +117,31 @@ for the full reasoning and the alternative that was rejected.
 
 The architecture is deliberately built so scaling out is a deployment change, not a code change
 — see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
-full 10x/100x/beyond story. Deployed today as a single Azure B2s VM (2 vCPU / 4GB RAM) running
-every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
+full 10x/100x/beyond story. It was previously deployed on a single Azure B2s VM (2 vCPU / 4GB RAM)
+running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
 
-### Measured performance
+### Local before/after: judge worker
 
-Three independent load tests against the deployed B2s VM (2 vCPU / 4 GB): the judge pipeline
-under sustained submission load, the C++ compile step in isolation, and the read path (pages +
-API) pushed to its breaking point. Raw output for every number below is saved under
-`scripts/results/` — nothing here is derived or estimated.
+**No reliable result yet.** `npm run benchmark:local` compares the worker on `main` (A) with this
+branch's at concurrency 1 (B) and 2 (C). The first full attempt, on 2026-12-30, stopped after 6 of 9
+runs. The laptop was short of memory, one run of A was invalid, and C alone ranged from 8.6 to 14.9
+verdicts/min between rounds, so the numbers don't support a conclusion about any of the setups.
 
-> **The judge figures (sections 1 and 2) were measured before the worker began reusing one run
-> container per submission.** At that time every test ran in its own container. They have not
-> been re-measured since.
+Machine: AMD Ryzen 5 7530U, 7.3 GB RAM, Windows 11 Home; Docker Desktop 29.6.1 (WSL2) with 12 CPUs
+and 3.5 GB.
+
+Raw output, including the invalid run:
+`scripts/results/local-benchmark-2026-12-30-incomplete.txt`
+
+### Historical results from the former Azure VM
+
+Three independent load tests from July 2026 against the B2s VM (2 vCPU / 4 GB), which no longer
+exists: the judge pipeline under sustained submission load, the C++ compile step in isolation, and
+the read path (pages + API) pushed to its breaking point. Raw output for every number below is
+saved under `scripts/results/`.
+
+> **Don't compare these with the local results above.** The hardware is different, and the judge
+> figures (sections 1 and 2) are from before the worker reused one run container per submission.
 
 #### 1. Judge pipeline (submit → verdict)
 
@@ -149,7 +161,7 @@ solution mix ~70% AC / 20% WA / 10% TLE (`simulate-contest.ts --load` — see DE
 
 - **API stays fast, judging queues up.** `POST /api/submissions` is O(1) work (write the Mongo
   doc, enqueue the job) that never blocks on queue depth — exactly as designed (ARCHITECTURE.md
-  §2's queue-decoupling principle). The 140s+ judge latency comes entirely from a single BullMQ
+  §2's queue-decoupling principle). The 140s+ judge latency came entirely from a single BullMQ
   worker processing one job at a time (`worker/src/index.ts`) behind a 45-deep queue.
 - **Throughput ceiling is judge-worker CPU** (19.1 verdicts/min here), which scales horizontally
   on queue depth (§12) — a separate ramp test found ~19 verdicts/min sustained capacity
@@ -204,36 +216,65 @@ Raw output: `scripts/results/k6-ceiling-2026-07-15.txt` (the OOM diagnosis) and
 
 ## Run it locally
 
+> **Known problem (December 2026):** MinIO removed `minio/minio` from Docker Hub, so
+> `docker compose up` and the benchmark work only on a machine that already has the image. It needs
+> replacing in `docker-compose.yml`, `docker-compose.prod.yml` and `scripts/bench/compose.yml`.
+
+You need Node 22, Docker, and ports 3000, 3001, 6379, 9000, 9001 and 27017 free.
+
 ```bash
-docker compose up -d          # Mongo, Redis, MinIO
 npm install
+cp api/.env.example api/.env
+cp worker/.env.example worker/.env
+cp frontend/.env.example frontend/.env.local
+docker compose up -d          # Mongo, Redis, MinIO
+docker build -f worker/judge/Dockerfile -t codearena-judge:12-bookworm .   # the judge sandbox image
 npm run seed                  # 7 problems, demo users, 2 demo contests
 ```
 
 Then, in three separate terminals:
 
 ```bash
-npm run dev:api        # :3001
+npm run dev:api         # :3001
 npm run dev:worker      # BullMQ consumer, no HTTP port
 npm run dev:frontend    # :3000
 ```
+
+Open `http://localhost:3000` and log in as `alice` / `DemoPass123`. `/styleguide` is the living
+design-system reference. AI hints need a real `GEMINI_API_KEY` in `api/.env`; everything else works
+without one. `docker compose down` stops the databases.
 
 After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes a
 couple of minutes and needs only the judge image, no Mongo/Redis/MinIO):
 
 ```bash
-docker build -f worker/judge/Dockerfile -t codearena-judge:12-bookworm .
 npm run verify:sandbox --workspace worker
 ```
 
-Visit `http://localhost:3000`. `/styleguide` is the living design-system reference. See
-`api/.env.example` / `worker/.env.example` / `frontend/.env.example` for the environment
-variables each service reads (copy each to `.env` before starting).
+### Benchmark the judge worker
+
+```bash
+npm run benchmark:local                              # the full comparison
+npm run benchmark:local -- --minutes=1 --rounds=1    # a quick trial
+npm run benchmark:local -- --cleanup                 # only needed if a run was force-killed
+```
+
+This compares the worker on `main` with the one in your checkout (`--base=<commit>` compares with
+another version). It needs only Docker and `npm install`: it starts its own stack, on ports 13001
+and 13002, and removes it afterwards without touching other containers or volumes. It refuses a
+non-local `BASE_URL`. Results go to `scripts/results/`. Allow about 2 hours for the full
+comparison, and close other programs first: low memory makes the results noise.
+
+### GitHub Codespaces
+
+`.devcontainer/` provides Node 22 and a Docker daemon on a 2-core / 8 GB machine. It has
+not been tested on Codespaces itself. The container builds and starts locally with the Dev Containers
+CLI, but the app and the benchmark have not been run in it.
 
 ## Docs
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — the authoritative design reference, read this first
-- [DEPLOY.md](DEPLOY.md) — the exact runbook used to deploy this to the live demo VM
-- [DEMO.md](DEMO.md) — a scripted walkthrough of the live demo, including deliberate failure
+- [DEPLOY.md](DEPLOY.md) — the runbook used for the former Azure VM deployment
+- [DEMO.md](DEMO.md) — a scripted walkthrough of a live demo, including deliberate failure
   scenarios
 - `/styleguide` — the design-system reference (ships to production)
