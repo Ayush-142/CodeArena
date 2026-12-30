@@ -4,23 +4,25 @@
 // header for REST calls, and once as the same header on a Socket.io handshake (socket.io-client
 // has no browser cookie jar, so the raw token has to be threaded through by hand).
 //
-// Resumable: bots already present in bot-tokens.json are reused with NO network call at all
-// (not even a login) — rl:auth (10 register/login attempts / 15min / IP, shared with every other
-// auth call from this machine, per api/src/config/rateLimits.ts) is precious when growing a large
-// pool incrementally, so re-running this script to add more bots must never re-spend budget on
-// ones it already has. Progress is written after every new bot (not just at the end), so a crash
-// or a long rate-limit wait mid-run never loses what's already been registered.
+// Resumable: a saved bot is reused if its token is unexpired, was issued by this BASE_URL, and is
+// still accepted by the server (GET /api/auth/me, which is not rate-limited). Otherwise the bot
+// logs in again, or registers if the server doesn't know it. Reuse matters because rl:auth allows
+// only 10 register/login attempts / 15min / IP (api/src/config/rateLimits.ts), so growing a pool
+// must not spend that budget on bots that are already fine. Progress is written after every bot,
+// so a crash or a long rate-limit wait never loses what's already been registered.
 //
 //   BASE_URL=https://your-vm npx tsx scripts/seed-bots.ts
 //   BASE_URL=https://your-vm BOT_COUNT=45 npx tsx scripts/seed-bots.ts   # grow an existing pool
 //
-// Env: BASE_URL (default http://localhost:3001), BOT_COUNT (default 15)
+// Env: BASE_URL (default http://localhost:3001), BOT_COUNT (default 15),
+// BOT_TOKENS_PATH (default scripts/bot-tokens.json)
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { staleTokenReason, type BotToken } from '../api/src/scripts/botTokens.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const OUTPUT_PATH = join(__dirname, 'bot-tokens.json');
+const OUTPUT_PATH = process.env.BOT_TOKENS_PATH || join(__dirname, 'bot-tokens.json');
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3001';
 const BOT_COUNT = Number(process.env.BOT_COUNT) || 15;
@@ -44,14 +46,14 @@ interface ApiResult {
 // Retries both 429 (server rate limit — sleeps the server's own retryAfterMs) and transport-level
 // failures (DNS hiccup, connect timeout — this deployed VM's connectivity has proven flaky enough
 // during long sessions that an unretried `fetch` throwing crashes and loses all unsaved progress).
-async function apiRequest(method: string, path: string, body?: unknown): Promise<ApiResult> {
+async function apiRequest(method: string, path: string, body?: unknown, token?: string): Promise<ApiResult> {
   let networkAttempt = 0;
   for (;;) {
     let res: Response;
     try {
       res = await fetch(`${BASE_URL}${path}`, {
         method,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(token ? { Cookie: `token=${token}` } : {}) },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       networkAttempt = 0;
@@ -87,13 +89,6 @@ function extractToken(setCookieHeader: string): string {
   return pair.slice(eq + 1);
 }
 
-interface BotToken {
-  handle: string;
-  email: string;
-  userId: string;
-  token: string;
-}
-
 function loadExisting(): Map<string, BotToken> {
   if (!existsSync(OUTPUT_PATH)) return new Map();
   const tokens: BotToken[] = JSON.parse(readFileSync(OUTPUT_PATH, 'utf8'));
@@ -104,33 +99,52 @@ function persist(byHandle: Map<string, BotToken>): void {
   writeFileSync(OUTPUT_PATH, JSON.stringify([...byHandle.values()], null, 2));
 }
 
-async function registerOrLoginBot(i: number): Promise<BotToken> {
+/** Why a saved bot must log in again, or null if its token still works on this server. */
+async function whyNotReusable(saved: BotToken): Promise<string | null> {
+  const stale = staleTokenReason(saved, BASE_URL);
+  if (stale) return stale;
+  const me = await apiRequest('GET', '/api/auth/me', undefined, saved.token);
+  if (me.status === 200 && me.body.id === saved.userId) return null;
+  return `the server rejected it (${me.status})`;
+}
+
+async function registerOrLoginBot(i: number, probablyRegistered: boolean): Promise<BotToken> {
   const handle = botHandle(i);
   const email = `${handle}@codearena.dev`;
 
-  let res = await apiRequest('POST', '/api/auth/register', { handle, email, password: BOT_PASSWORD });
-  if (res.status === 201 && res.setCookie) {
-    return { handle, email, userId: res.body.id as string, token: extractToken(res.setCookie) };
-  }
-  if (res.status === 409) {
-    res = await apiRequest('POST', '/api/auth/login', { handle, password: BOT_PASSWORD });
-    if (res.status === 200 && res.setCookie) {
-      return { handle, email, userId: res.body.id as string, token: extractToken(res.setCookie) };
+  // Try the likelier call first: each one costs an rl:auth attempt.
+  const calls = [
+    { path: '/api/auth/login', body: { handle, password: BOT_PASSWORD }, ok: 200, retryOn: 401 },
+    { path: '/api/auth/register', body: { handle, email, password: BOT_PASSWORD }, ok: 201, retryOn: 409 },
+  ];
+  if (!probablyRegistered) calls.reverse();
+
+  let res: ApiResult = { status: 0, body: null };
+  for (const call of calls) {
+    res = await apiRequest('POST', call.path, call.body);
+    if (res.status === call.ok && res.setCookie) {
+      return { handle, email, userId: res.body.id as string, token: extractToken(res.setCookie), baseUrl: BASE_URL };
     }
+    if (res.status !== call.retryOn) break;
   }
   throw new Error(`failed to register/login bot ${handle}: ${res.status} ${JSON.stringify(res.body)}`);
 }
 
 async function main(): Promise<void> {
   const byHandle = loadExisting();
-  console.log(`${byHandle.size} bot(s) already in ${OUTPUT_PATH} — reusing without a network call`);
+  console.log(`${byHandle.size} bot(s) already in ${OUTPUT_PATH}`);
   console.log(`ensuring ${BOT_COUNT} bots exist against ${BASE_URL}...`);
 
   for (let i = 1; i <= BOT_COUNT; i++) {
     const handle = botHandle(i);
-    if (byHandle.has(handle)) continue; // already have a token — zero rl:auth spend
+    const saved = byHandle.get(handle);
+    const reason = saved ? await whyNotReusable(saved) : null;
+    if (saved && !reason) continue; // zero rl:auth spend
+    if (reason) console.log(`  ${handle}: saved token not usable, ${reason} — logging in again`);
 
-    const bot = await registerOrLoginBot(i);
+    // A token from this same server means the account very likely exists there.
+    const probablyRegistered = saved?.baseUrl === BASE_URL;
+    const bot = await registerOrLoginBot(i, probablyRegistered);
     byHandle.set(handle, bot);
     persist(byHandle); // after every new bot — a crash or long 429 wait mid-run loses nothing
     console.log(`  bot ready: ${bot.handle} (${bot.userId})`);

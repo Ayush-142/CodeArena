@@ -12,7 +12,7 @@
 // Env: BASE_URL (default http://localhost:3001), SIMULATOR_BOT_COUNT (default 8),
 // SIMULATOR_MAX_CONCURRENT (default 3), LOAD_MAX_INFLIGHT_PER_BOT (default 3),
 // LOAD_DURATION_MINUTES (default 5), LOAD_WARMUP_COUNT (default 3),
-// REDIS_TUNNEL_URL (default redis://127.0.0.1:6379), RAMP_STAGE_SECONDS (default 50),
+// BOT_TOKENS_PATH (default scripts/bot-tokens.json), REDIS_TUNNEL_URL (default redis://127.0.0.1:6379), RAMP_STAGE_SECONDS (default 50),
 // RAMP_DRAIN_DEADLINE_MS (default 300000).
 //
 // --load/--ramp are acceptance-test tools, not demo features: they deliberately saturate the
@@ -47,10 +47,11 @@ import { Contest } from '../models/Contest.js';
 import { Problem } from '../models/Problem.js';
 import { User } from '../models/User.js';
 import { Submission } from '../models/Submission.js';
+import { staleTokenReason, type BotToken } from './botTokens.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SOLUTIONS_DIR = join(__dirname, '../../../scripts/solutions');
-const BOT_TOKENS_PATH = join(__dirname, '../../../scripts/bot-tokens.json');
+const BOT_TOKENS_PATH = process.env.BOT_TOKENS_PATH || join(__dirname, '../../../scripts/bot-tokens.json');
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3001';
 const BOT_COUNT = Number(process.env.SIMULATOR_BOT_COUNT) || 8;
@@ -375,24 +376,44 @@ function percentile(sorted: number[], p: number): number | null {
 // --- Load-test bot sessions: read from scripts/bot-tokens.json (written by scripts/seed-bots.ts)
 // instead of registering a fresh throwaway set — --load reuses the same 15 accounts every run so
 // results aren't confounded by fresh-account effects, and so the accounts persist for repeat runs. ---
-interface BotToken {
-  handle: string;
-  email: string;
-  userId: string;
-  token: string;
-}
-
 interface LoadSession extends Session {
   userId: string;
   token: string; // raw JWT — needed as-is for the Socket.io handshake's Cookie header (socket.io-client has no cookie jar)
 }
 
-function loadBotSessions(): LoadSession[] {
+/** Which bots of bot-tokens.json a run uses: `count` of them, starting at index `offset`. */
+interface BotPool {
+  offset: number;
+  count: number;
+}
+
+// `pool` is what the run submits with, and every token in it must be usable. `others` are the
+// remaining usable bots, which are only registered for the contest: registration closes when it
+// starts, and a later --load/--ramp against the same contest may use a different pool.
+function loadBotSessions({ offset, count }: BotPool): { pool: LoadSession[]; others: LoadSession[] } {
+  const seedCommand = `BASE_URL=${BASE_URL} BOT_COUNT=${offset + count} npx tsx scripts/seed-bots.ts`;
   if (!existsSync(BOT_TOKENS_PATH)) {
-    throw new Error(`${BOT_TOKENS_PATH} not found — run "npx tsx scripts/seed-bots.ts" first`);
+    throw new Error(`${BOT_TOKENS_PATH} not found — run "${seedCommand}" first`);
   }
   const tokens: BotToken[] = JSON.parse(readFileSync(BOT_TOKENS_PATH, 'utf8'));
-  return tokens.map((t) => ({ handle: t.handle, userId: t.userId, token: t.token, cookie: `token=${t.token}` }));
+  const poolTokens = tokens.slice(offset, offset + count);
+  if (poolTokens.length < count) {
+    throw new Error(
+      `this run needs ${count} bots starting at index ${offset}, but ${BOT_TOKENS_PATH} only has ` +
+        `${tokens.length} — run "${seedCommand}"`,
+    );
+  }
+  for (const t of poolTokens) {
+    const reason = staleTokenReason(t, BASE_URL);
+    if (reason) {
+      throw new Error(`saved token for ${t.handle} can't be used with ${BASE_URL}: ${reason} — run "${seedCommand}"`);
+    }
+  }
+  const toSession = (t: BotToken) => ({ handle: t.handle, userId: t.userId, token: t.token, cookie: `token=${t.token}` });
+  return {
+    pool: poolTokens.map(toSession),
+    others: tokens.filter((t) => !poolTokens.includes(t) && !staleTokenReason(t, BASE_URL)).map(toSession),
+  };
 }
 
 interface ContestSummary {
@@ -566,7 +587,7 @@ interface LoadRunContext {
 // Shared setup for both --load and --ramp: resolve the contest, load bot sessions from
 // bot-tokens.json, register them (must happen before startAt), discover the contest's real
 // problems once running, load their solutions, and bring up one Socket.io connection per bot.
-async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> {
+async function prepareLoadRun(requiredMinutes: number, botPool: BotPool): Promise<LoadRunContext> {
   console.log(`resolving contest "${CONTEST_SLUG}" via ${BASE_URL}...`);
   const contestSummary = await resolveContestBySlug(CONTEST_SLUG);
   const contestId = contestSummary._id;
@@ -574,12 +595,13 @@ async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> 
   const endAt = new Date(contestSummary.endAt);
   console.log(`  contest ${contestId}: startAt=${startAt.toISOString()} endAt=${endAt.toISOString()}`);
 
-  const sessions = loadBotSessions();
-  console.log(`loaded ${sessions.length} bot sessions from ${BOT_TOKENS_PATH}`);
+  const { pool: sessions, others } = loadBotSessions(botPool);
+  const allBots = [...sessions, ...others];
+  console.log(`loaded ${sessions.length} bot sessions for this run (${others.length} others) from ${BOT_TOKENS_PATH}`);
 
   if (Date.now() < startAt.getTime()) {
-    console.log(`registering ${sessions.length} bots for contest ${contestId} (must happen before startAt)...`);
-    await registerBotsForContest(sessions, contestId);
+    console.log(`registering ${allBots.length} bots for contest ${contestId} (must happen before startAt)...`);
+    await registerBotsForContest(allBots, contestId);
     const waitMs = startAt.getTime() - Date.now() + 2000; // +2s margin past the exact boundary
     if (waitMs > 0) {
       console.log(`waiting ${Math.ceil(waitMs / 1000)}s for the contest to start...`);
@@ -593,7 +615,7 @@ async function prepareLoadRun(requiredMinutes: number): Promise<LoadRunContext> 
     // already-registered bot is a harmless no-op from this script's point of view; a bot that
     // truly never made it in just won't be able to submit and gets skipped below.
     console.log(`contest ${contestId} is already running — attempting registration anyway (idempotent if already done)...`);
-    await registerBotsForContest(sessions, contestId);
+    await registerBotsForContest(allBots, contestId);
   }
 
   const remainingMinutes = (endAt.getTime() - Date.now()) / 60_000;
@@ -987,12 +1009,12 @@ function printWindowSummary(r: LoadWindowResult): void {
 // (15) are official --load's dedicated pool, and bot31-45 (15) are --ramp's — reused across ALL
 // 5 stages (rl:auth's own 10-attempts/15min/IP cap makes registering enough bots for fully
 // disjoint ramp stages impractically slow — see the ramp comment below for why reuse is safe here).
-const OFFICIAL_BOT_OFFSET = Number(process.env.OFFICIAL_BOT_OFFSET) || 15;
+const OFFICIAL_BOT_OFFSET = Number(process.env.OFFICIAL_BOT_OFFSET || 15); // 0 is a valid offset
 const OFFICIAL_BOT_COUNT = 15;
 // Independently overridable (not just derived from OFFICIAL_BOT_OFFSET/COUNT) so a ramp pool
 // that's accumulated rl:sub usage from a prior run today can be swapped for a fresh, never-used
 // range (e.g. RAMP_BOT_OFFSET=45 to use bot46-60) without touching --load's own pool.
-const RAMP_BOT_OFFSET = Number(process.env.RAMP_BOT_OFFSET) || OFFICIAL_BOT_OFFSET + OFFICIAL_BOT_COUNT; // 30
+const RAMP_BOT_OFFSET = Number(process.env.RAMP_BOT_OFFSET || OFFICIAL_BOT_OFFSET + OFFICIAL_BOT_COUNT); // 30
 const RAMP_BOT_COUNT = 15;
 
 // Acceptance/load test — NOT a demo feature (see file header). Measures exactly the metrics
@@ -1004,21 +1026,14 @@ const RAMP_BOT_COUNT = 15;
 // concurrency is bots × in-flight-per-bot, not a single global cap.
 async function runOfficialLoadTest(): Promise<void> {
   const requiredMinutes = LOAD_DURATION_MINUTES + 5; // window + warm-up + drain buffer
-  const ctx = await prepareLoadRun(requiredMinutes);
-  const officialSessions = ctx.sessions.slice(OFFICIAL_BOT_OFFSET, OFFICIAL_BOT_OFFSET + OFFICIAL_BOT_COUNT);
-  if (officialSessions.length < OFFICIAL_BOT_COUNT) {
-    throw new Error(
-      `--load needs ${OFFICIAL_BOT_COUNT} bots at offset ${OFFICIAL_BOT_OFFSET} (bot${OFFICIAL_BOT_OFFSET + 1}..) — ` +
-        `only ${officialSessions.length} available in ${BOT_TOKENS_PATH}. Register more via scripts/seed-bots.ts.`,
-    );
-  }
+  const ctx = await prepareLoadRun(requiredMinutes, { offset: OFFICIAL_BOT_OFFSET, count: OFFICIAL_BOT_COUNT });
   const queueProbe = openQueueDepthProbe();
 
-  await runWarmup(officialSessions[0], ctx.problems, ctx.solutions, ctx.contestId);
+  await runWarmup(ctx.sessions[0], ctx.problems, ctx.solutions, ctx.contestId);
 
   const result = await runLoadWindow({
     label: 'official load test window',
-    sessions: officialSessions,
+    sessions: ctx.sessions,
     problems: ctx.problems,
     solutions: ctx.solutions,
     contestId: ctx.contestId,
@@ -1061,24 +1076,14 @@ const RAMP_DRAIN_DEADLINE_MS = Number(process.env.RAMP_DRAIN_DEADLINE_MS) || 300
 
 async function runRampTest(): Promise<void> {
   const requiredMinutes = RAMP_STAGES.length * (RAMP_STAGE_SECONDS / 60 + RAMP_DRAIN_DEADLINE_MS / 60_000) + 2;
-  const ctx = await prepareLoadRun(requiredMinutes);
-
-  const rampSessions = ctx.sessions.slice(RAMP_BOT_OFFSET, RAMP_BOT_OFFSET + RAMP_BOT_COUNT);
-  if (rampSessions.length < RAMP_BOT_COUNT) {
-    throw new Error(
-      `--ramp needs ${RAMP_BOT_COUNT} bots at offset ${RAMP_BOT_OFFSET} (bot${RAMP_BOT_OFFSET + 1}..) — ` +
-        `only ${rampSessions.length} available in ${BOT_TOKENS_PATH}. Register more via scripts/seed-bots.ts ` +
-        `(BOT_COUNT=${RAMP_BOT_OFFSET + RAMP_BOT_COUNT}).`,
-    );
-  }
-
+  const ctx = await prepareLoadRun(requiredMinutes, { offset: RAMP_BOT_OFFSET, count: RAMP_BOT_COUNT });
   const queueProbe = openQueueDepthProbe();
 
   const results: LoadWindowResult[] = [];
   for (const stage of RAMP_STAGES) {
     const result = await runLoadWindow({
-      label: `ramp stage ${results.length + 1} (${rampSessions.length} bots × ${stage.perBotCap} in-flight)`,
-      sessions: rampSessions,
+      label: `ramp stage ${results.length + 1} (${ctx.sessions.length} bots × ${stage.perBotCap} in-flight)`,
+      sessions: ctx.sessions,
       problems: ctx.problems,
       solutions: ctx.solutions,
       contestId: ctx.contestId,
