@@ -23,6 +23,9 @@ export const env = {
   // assumed). 18 leaves a 2-request margin under that hard limit for retries/testing.
   hintGlobalDailyLimit: Number(process.env.HINT_GLOBAL_DAILY_LIMIT) || 18,
 
+  // How often each API instance looks for lost submissions, and how long one must have been unchanged.
+  reconcileIntervalMs: Math.max(1_000, Number(process.env.RECONCILE_INTERVAL_MS) || 60_000),
+
   // Phase 6 (Nakalchi integration): fire-and-forget integrity:analyze
   // enqueue at contest finalization (contests/rebuild.ts) is gated behind
   // this flag - off by default so an unconfigured deployment doesn't try to

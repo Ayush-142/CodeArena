@@ -22,6 +22,7 @@ import { internalContestsRouter } from './routes/internalContests.js';
 import { internalWebhooksRouter } from './routes/internalWebhooks.js';
 import { initSocket } from './socket/index.js';
 import { getWorkerHeartbeat } from './metrics.js';
+import { startReconciler } from './reconciler.js';
 import { logger } from './logger.js';
 
 // Reproduced against @google/genai@2.10.0 (pinned "^2.10.0" in api/package.json; confirmed
@@ -161,3 +162,4 @@ const port = Number(process.env.PORT || 3001);
 httpServer.listen(port, () => {
   logger.info({ port }, 'API listening');
 });
+startReconciler();

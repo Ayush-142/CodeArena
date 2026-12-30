@@ -22,7 +22,8 @@ services:
     mem_limit: 128m
     command: ['redis-server', '--save', '', '--appendonly', 'no']
     ports: ['127.0.0.1:${BENCH_REDIS_PORT}:6379']
-    tmpfs: ['/data']
+    # Stays empty, as saving is off, unless verify-scaling.ts saves before it stops Redis.
+    volumes: ['redis-data:/data']
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 3s
@@ -89,4 +90,5 @@ services:
 volumes:
   mongo-data:
   mongo-config:
+  redis-data:
   minio-data:

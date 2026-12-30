@@ -37,8 +37,8 @@ export async function judge(
       const testcase = problem.testcases[i];
       const [input, expectedOutput] = await timeStep('testFiles', () =>
         Promise.all([
-          loadTestFile(problem.slug, `${testcase.key}.in`, testcase.inputKey),
-          loadTestFile(problem.slug, `${testcase.key}.out`, testcase.outputKey),
+          loadTestFile(problem.slug, `${testcase.key}.in`, testcase.inputKey, testcase.inputSha256),
+          loadTestFile(problem.slug, `${testcase.key}.out`, testcase.outputKey, testcase.outputSha256),
         ]),
       );
 

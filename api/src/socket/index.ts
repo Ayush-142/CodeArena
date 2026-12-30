@@ -8,6 +8,7 @@ import { env } from '../config/env.js';
 import { AUTH_COOKIE_NAME, verifyAuthToken } from '../middleware/auth.js';
 import { incrementActiveSocketConnections, decrementActiveSocketConnections } from '../metrics.js';
 import { logger } from '../logger.js';
+import { createUpdateThrottle } from './updateThrottle.js';
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
@@ -26,6 +27,8 @@ const VERDICTS_CHANNEL = 'ch:verdicts';
 const LEADERBOARD_CHANNEL = 'ch:leaderboard';
 const HINTS_CHANNEL = 'ch:hints';
 const RUN_CHANNEL = 'ch:run';
+
+const LEADERBOARD_UPDATE_INTERVAL_MS = 1_000; // per contest and API instance
 
 // Single entry point. Zero imports from routes/* — this module must stay movable to its own
 // process/workspace later by changing only the bootstrap that calls initSocket(httpServer).
@@ -107,7 +110,11 @@ export async function initSocket(
     });
   });
 
-  // --- Dedicated 3rd Redis client: app-level subscriber for channel `ch:verdicts`. ---
+  // --- Dedicated 3rd Redis client: app-level subscriber for the `ch:*` channels. ---
+  // Every API instance subscribes, so every instance gets every message, and each one must emit only
+  // to the sockets connected to itself: io.local. A plain io.to(room) goes through the Redis adapter
+  // to all instances, so with N of them every client would get every event N times.
+  //
   // Deliberately separate from adapterPubClient/adapterSubClient above — those two are owned
   // by @socket.io/redis-adapter for its own internal cross-instance broadcast protocol; mixing
   // this app-level subscription onto them would conflate two different concerns, and node-redis
@@ -130,14 +137,20 @@ export async function initSocket(
     }
     const room = `user:${parsed.userId}`;
     // Strip userId — client-facing payload is exactly { submissionId, verdict }. userId is
-    // implied by which room received it; never broadcast, only io.to(room).
+    // implied by which room received it; never broadcast, only sent to that room.
     const payload: VerdictClientEvent = { submissionId: parsed.submissionId, verdict: parsed.verdict };
-    io.to(room).emit('verdict', payload);
+    io.local.to(room).emit('verdict', payload);
     logger.info({ submissionId: parsed.submissionId, room }, '[socket] emitted verdict');
   });
 
   // Same client, second subscription — node-redis v4 supports multiple channel
   // subscriptions per subscriber-mode client, so no 4th dedicated client is needed.
+  // Every score change is published, and each update makes every viewer refetch the leaderboard.
+  const leaderboardUpdates = createUpdateThrottle(LEADERBOARD_UPDATE_INTERVAL_MS, (contestId, finalized) => {
+    const payload: LeaderboardClientEvent = { contestId, finalized: finalized || undefined };
+    io.local.to(`contest:${contestId}`).emit('leaderboard:update', payload);
+    logger.info({ contestId, finalized }, '[socket] emitted leaderboard:update');
+  });
   await verdictSubscriber.subscribe(LEADERBOARD_CHANNEL, (message) => {
     let parsed: LeaderboardPubSubMessage;
     try {
@@ -151,17 +164,15 @@ export async function initSocket(
       return;
     }
     const room = `contest:${parsed.contestId}`;
-    const payload: LeaderboardClientEvent = { contestId: parsed.contestId, finalized: parsed.finalized };
-    io.to(room).emit('leaderboard:update', payload);
+    leaderboardUpdates(parsed.contestId, Boolean(parsed.finalized));
     if (parsed.finalized) {
       // Only contest:announcement producer in this phase — no admin-authored
       // announcement endpoint exists (not in ARCHITECTURE.md's API surface).
-      io.to(room).emit('contest:announcement', {
+      io.local.to(room).emit('contest:announcement', {
         contestId: parsed.contestId,
         message: 'Contest finalized — final standings are posted.',
       });
     }
-    logger.info({ contestId: parsed.contestId, room }, '[socket] emitted leaderboard:update');
   });
 
   // Same client, third subscription — hints are private, so this always emits to a
@@ -181,11 +192,11 @@ export async function initSocket(
     const room = `user:${parsed.userId}`;
     if (parsed.type === 'chunk') {
       const payload: HintClientEvent = { submissionId: parsed.submissionId, level: parsed.level, chunk: parsed.chunk };
-      io.to(room).emit('hint:chunk', payload);
+      io.local.to(room).emit('hint:chunk', payload);
     } else if (parsed.type === 'done') {
-      io.to(room).emit('hint:done', { submissionId: parsed.submissionId, level: parsed.level });
+      io.local.to(room).emit('hint:done', { submissionId: parsed.submissionId, level: parsed.level });
     } else {
-      io.to(room).emit('hint:error', { submissionId: parsed.submissionId, level: parsed.level });
+      io.local.to(room).emit('hint:error', { submissionId: parsed.submissionId, level: parsed.level });
     }
   });
 
@@ -206,7 +217,7 @@ export async function initSocket(
     }
     const room = `user:${parsed.userId}`;
     const payload: RunClientEvent = { runId: parsed.runId };
-    io.to(room).emit('run:result', payload);
+    io.local.to(room).emit('run:result', payload);
     logger.info({ runId: parsed.runId, room }, '[socket] emitted run:result');
   });
 

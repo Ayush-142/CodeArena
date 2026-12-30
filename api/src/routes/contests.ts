@@ -2,17 +2,19 @@ import { Router } from 'express';
 import mongoose from 'mongoose';
 import { Contest } from '../models/Contest.js';
 import { Problem } from '../models/Problem.js';
-import { User } from '../models/User.js';
 import { requireAuth } from '../middleware/auth.js';
 import { AppError, asyncHandler } from '../middleware/errors.js';
 import { redisClient } from '../redis/client.js';
 import {
-  unpackScore,
-  rebuildRedisLeaderboard,
+  ensureBoardReady,
   tryFinalizeContest,
   backfillFinalStandingsCells,
   computeUserStandingsCells,
 } from '../contests/rebuild.js';
+import { boardKey, unpackScore } from '../contests/leaderboard.js';
+import { buildProblemColumns, DEFAULT_PAGE_LIMIT, readLivePage, type LivePage } from '../contests/livePage.js';
+import { shareLoad } from '../contests/shareLoad.js';
+import { wholeNumberQuery } from '../validation.js';
 
 export const contestsRouter = Router();
 
@@ -26,23 +28,16 @@ export function computePhase(startAt: Date, endAt: Date, now: number): Phase {
 
 const PROBLEM_DETAIL_FIELDS = 'slug title statementMd difficulty tags timeLimitMs memoryLimitMb samples';
 
-// A-Z by contest.problemIds order; falls back to a numeric label past 26 problems
-// (not expected in practice, but avoids an undefined label rather than guarding against it).
-function buildProblemColumns(problemIds: { toString(): string }[]): { problemId: string; label: string }[] {
-  return problemIds.map((id, i) => ({
-    problemId: id.toString(),
-    label: i < 26 ? String.fromCharCode(65 + i) : `P${i + 1}`,
-  }));
-}
-
 contestsRouter.get(
   '/',
   asyncHandler(async (req, res) => {
-    const contests = await Contest.find({})
-      .sort({ startAt: 1 })
-      .select('title slug startAt endAt problemIds registeredUserIds')
-      .lean();
     const userId = req.user?.userId;
+    // The user's contests are found inside MongoDB, instead of loading everyone's registrations here.
+    const [contests, registered] = await Promise.all([
+      Contest.find({}).sort({ startAt: 1 }).select('title slug startAt endAt problemIds').lean(),
+      userId ? Contest.find({ registeredUserIds: userId }).select('_id').lean() : [],
+    ]);
+    const registeredIds = new Set(registered.map((c) => c._id.toString()));
 
     res.json({
       serverTime: Date.now(),
@@ -53,7 +48,7 @@ contestsRouter.get(
         startAt: c.startAt,
         endAt: c.endAt,
         problemCount: c.problemIds.length,
-        isRegistered: userId ? c.registeredUserIds.some((rid) => rid.toString() === userId) : false,
+        isRegistered: registeredIds.has(c._id.toString()),
       })),
     });
   }),
@@ -136,8 +131,12 @@ contestsRouter.get(
   }),
 );
 
-const DEFAULT_LEADERBOARD_LIMIT = 50;
 const MAX_LEADERBOARD_LIMIT = 100;
+
+// Concurrent requests share one read. `key` separates reads that started at different moments: a
+// request that knows the contest is final must not join a read that may have begun before that.
+const loadContest = (id: string, key: 'first' | 'final') =>
+  shareLoad(`contest:${key}:${id}`, () => Contest.findById(id).select('-registeredUserIds').lean().exec());
 
 contestsRouter.get(
   '/:id/leaderboard',
@@ -146,31 +145,54 @@ contestsRouter.get(
       throw new AppError(400, 'VALIDATION_ERROR', 'invalid id');
     }
     const id = String(req.params.id);
-    const offset = Math.max(0, Number(req.query.offset) || 0);
-    const limit = Math.min(MAX_LEADERBOARD_LIMIT, Math.max(1, Number(req.query.limit) || DEFAULT_LEADERBOARD_LIMIT));
+    const offset = wholeNumberQuery('offset', req.query.offset, 0);
+    const limit = Math.min(MAX_LEADERBOARD_LIMIT, wholeNumberQuery('limit', req.query.limit, DEFAULT_PAGE_LIMIT) || DEFAULT_PAGE_LIMIT);
 
-    let contest = await Contest.findById(id).lean();
+    const now = Date.now();
+    const userId = req.user?.userId;
+
+    const sendLivePage = async ({ problems, total, rows }: LivePage): Promise<void> => {
+      const key = boardKey(id);
+      let me = null;
+      if (userId) {
+        const [rank, score] = await Promise.all([redisClient.zRevRank(key, userId), redisClient.zScore(key, userId)]);
+        if (rank !== null && score !== null) {
+          me = { rank: rank + 1, ...unpackScore(score) };
+        }
+      }
+      res.json({ serverTime: now, isFinalized: false, total, problems, rows, me });
+    };
+
+    // While the contest runs, usually without any MongoDB query. The page carries the contest's times,
+    // which are compared with the clock here, so the end of the contest takes effect at once.
+    const page = await readLivePage(id, offset, limit);
+    if (page && now >= page.startAt && now <= page.endAt) {
+      await sendLivePage(page);
+      return;
+    }
+
+    let contest = await loadContest(id, 'first');
     if (!contest) {
       throw new AppError(404, 'NOT_FOUND', 'contest not found');
     }
-
-    const now = Date.now();
     if (now < contest.startAt.getTime()) {
       throw new AppError(400, 'CONTEST_NOT_STARTED', 'this contest has not started yet');
     }
-
-    const userId = req.user?.userId;
 
     // Lazily finalize on first read after endAt (decision #6) — may flip isFinalized
     // mid-request, so re-read the contest doc if it just happened.
     if (!contest.isFinalized && now > contest.endAt.getTime()) {
       const justFinalized = await tryFinalizeContest(id);
       if (justFinalized) {
-        contest = await Contest.findById(id).lean();
+        contest = await loadContest(id, 'final');
       }
     }
 
-    const problems = buildProblemColumns(contest!.problemIds);
+    // May rebuild the board first (after a Redis flush, or if a verdict couldn't be written to it).
+    if (!contest!.isFinalized && (await ensureBoardReady(id)) === 'finalized') {
+      contest = await loadContest(id, 'final');
+      if (!contest) throw new AppError(404, 'NOT_FOUND', 'contest not found');
+    }
 
     if (contest!.isFinalized) {
       let standings = contest!.finalStandings;
@@ -198,7 +220,7 @@ contestsRouter.get(
         serverTime: now,
         isFinalized: true,
         total: standings.length,
-        problems,
+        problems: buildProblemColumns(contest!.problemIds),
         rows,
         me: mine
           ? { rank: mine.rank, solvedCount: mine.solvedCount, penaltyMinutes: mine.penaltyMinutes }
@@ -207,44 +229,9 @@ contestsRouter.get(
       return;
     }
 
-    const key = `lb:${id}`;
-    // Self-healing Redis-flush recovery (decision #7): if the ZSET is missing, rebuild
-    // it from Mongo via the same algorithm finalization uses, before serving this read.
-    const exists = await redisClient.exists(key);
-    if (!exists) {
-      await rebuildRedisLeaderboard(id, contest!.endAt);
-    }
-
-    const total = await redisClient.zCard(key);
-    const entries = await redisClient.zRangeWithScores(key, offset, offset + limit - 1, { REV: true });
-    const userIds = entries.map((e) => String(e.value));
-    const users = await User.find({ _id: { $in: userIds } }).select('handle').lean();
-    const handleById = new Map(users.map((u) => [u._id.toString(), u.handle]));
-    // No `cells` here — a live row's per-problem breakdown is a separate, bounded,
-    // click-triggered fetch (GET /:id/leaderboard/:userId below), not part of this
-    // hot path.
-    const rows = entries.map((e, i) => {
-      const { solvedCount, penaltyMinutes } = unpackScore(e.score);
-      return {
-        rank: offset + i + 1,
-        userId: String(e.value),
-        handle: handleById.get(String(e.value)) ?? 'unknown',
-        solvedCount,
-        penaltyMinutes,
-      };
-    });
-
-    let me = null;
-    if (userId) {
-      const rank = await redisClient.zRevRank(key, userId);
-      const score = await redisClient.zScore(key, userId);
-      if (rank !== null && score !== null) {
-        const { solvedCount, penaltyMinutes } = unpackScore(score);
-        me = { rank: rank + 1, solvedCount, penaltyMinutes };
-      }
-    }
-
-    res.json({ serverTime: now, isFinalized: false, total, problems, rows, me });
+    const livePage = await readLivePage(id, offset, limit);
+    if (!livePage) throw new AppError(503, 'LEADERBOARD_UNAVAILABLE', 'the leaderboard is being rebuilt, try again shortly');
+    await sendLivePage(livePage);
   }),
 );
 
@@ -257,7 +244,7 @@ contestsRouter.get(
       throw new AppError(400, 'VALIDATION_ERROR', 'invalid id');
     }
 
-    const contest = await Contest.findById(id).lean();
+    const contest = await loadContest(id, 'first');
     if (!contest) {
       throw new AppError(404, 'NOT_FOUND', 'contest not found');
     }

@@ -356,6 +356,36 @@ docker compose -f docker-compose.prod.yml --env-file .env.production --profile j
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d
 ```
 
+If you run more than one worker, stop all the old ones before starting any that contain the change to
+recalculated contest scores (`worker/src/leaderboard.ts`). Older workers add to a score with `ZINCRBY`,
+which corrupts a live board that newer ones also write to. MongoDB isn't affected.
+
+If `worker/.env.production` sets `COMPILE_TIMEOUT_MS`, remove it before redeploying: the worker exits at
+startup while it is set. `COMPILE_CPU_LIMIT_SECONDS` (default 20) and `COMPILE_WALL_LIMIT_MS` (default
+60000) replace it, and the defaults are usually right.
+
+After upgrading from a version without test-file hashes, run the seed command from B8 again. It stores a
+SHA-256 for each test file, with which the worker checks its copy and no longer asks storage about every
+file. Problems without hashes keep working as before.
+
+**More than one API instance:** the load balancer in front of them needs sticky sessions for
+`/socket.io/*`, because Socket.io starts with HTTP long-polling. In the `Caddyfile` that means listing
+the instances in that route's `reverse_proxy` with `lb_policy cookie`. **This Caddy configuration is
+untested:** this repo has only been deployed with one API instance. `npm run verify:scaling` shows that
+sticky sessions are needed, not that this provides them, so test it before relying on it. See the README's
+"Scaling & performance".
+
+**Leaderboard API:** `offset` and `limit` must be whole numbers; anything else now gets a 400 instead of the
+default. Only pages of 50 that start at a multiple of 50 and exist are cached (for 10 s). Scripts that poll
+the leaderboard of a running contest should ask for those: every other page is read from MongoDB each time.
+
+**Verdicts that arrive late:** a contest is finalized the first time its leaderboard is opened after it
+ends. For 10 minutes after the end, finalization waits for submissions that are still being judged. After
+that it goes ahead without them, so a verdict that arrives more than 10 minutes after the contest ends can
+be missing from the final standings. The submission itself still gets its verdict, but the final standings
+aren't recalculated. If judging is far behind when a contest ends, or the worker is down, get the queue
+empty within those 10 minutes.
+
 **Full stop** (keeps volumes — Mongo/Silo/Caddy cert data survive):
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production down
@@ -369,10 +399,13 @@ docker compose -f docker-compose.prod.yml --env-file .env.production down
 |---|---|
 | Caddy shows a self-signed/invalid cert warning | ACME challenge failed — usually port 80 blocked (recheck the NSG rule from A2) or DNS hasn't propagated yet (recheck B4's `dig`). `docker compose logs caddy` shows the actual ACME error. |
 | `api`/`worker` stuck restarting | `docker compose logs api` (or `worker`) — almost always a wrong value in `api/.env.production`/`worker/.env.production` (check `MONGO_URI`'s username/password match the root file exactly — env_file values are literal, not `${VAR}`-substituted). |
+| `worker` keeps restarting with `worker not started: ...` | It checks Docker at startup. `cannot reach Docker`: see the next row. `needs Docker on a cgroup v2 host`: the judge measures CPU time from cgroup v2 files; `docker info` must show `Cgroup Version: 2` (the default on Ubuntu 21.10+, Debian 11+ and Fedora 31+). |
+| `worker not started: COMPILE_TIMEOUT_MS is no longer supported` or `... must be ...` | A setting in `worker/.env.production` is outdated or invalid; the message names it. Fix or remove it, then `up -d worker` again. |
 | `worker` can't spawn judge containers | Confirm `/var/run/docker.sock` is actually mounted (`docker compose config` should show it under `worker.volumes`) and that Docker itself is running on the host (`sudo systemctl status docker`). |
 | Registration/login "rate limited" during testing | `rl:auth:{ip}` is 10 attempts/15min/IP (`api/src/config/rateLimits.ts`) — shared between register and login from the same source IP; wait out the window or use a different account for the next test. |
 | `git pull` conflicts with local `.env.production` files | It shouldn't — they're gitignored and were never tracked. If you see a conflict, something else was edited in a tracked file; resolve normally, the env files are untouched either way. |
-| Submissions from during a Redis outage stuck at `queued` | Expected — see ARCHITECTURE.md §11. Once Redis is back: `docker compose -f docker-compose.prod.yml --env-file .env.production exec api node api/dist/scripts/recover-stalled-submissions.js`. |
+| Submissions stuck at `queued` or `running` after an outage | Wait: once a minute the API queues submissions that lost their job again, so they are judged within about two minutes of Redis and the worker being back. If not, check that the worker runs, and look for `reconciler pass failed` in the `api` log. |
+| A submission shows `JE` (judge error) | It crashed the worker in 3 rounds, or judging failed in at least 3 rounds (of 3 attempts each) and the submission was at least 15 minutes old. `docker compose logs worker` has the reason, under `judge job failed` with its ID. JE never counts in a contest. The user can submit again. If your outages last longer, raise `JUDGE_ERROR_MIN_AGE_MS` in `worker/.env.production`. |
 | A service (e.g. `minio`) shows `unhealthy` during heavy load, like mid-build | Check `docker stats` / `free -h` before assuming the service is broken — the box is genuinely small and can be busy, not dead. The healthchecks are already tuned tolerant for this (`start_period: 30s`, `timeout: 10s`, `retries: 12` — see `docker-compose.prod.yml`); this row is for while you're waiting on those to catch up, or if it still doesn't recover. |
 | A container's `BLOCK I/O` in `docker stats` keeps growing by gigabytes while it sits pinned at its `mem_limit` | The limit is too small for that service's actual working set — it's thrashing its page cache against disk (confirmed root cause for `minio` at 256m: memory pinned at the limit, ~186GB cumulative block reads during one `up --build`, which saturated the IOPS-capped Azure disk and starved its own healthcheck). Raise `mem_limit` for that service rather than assuming it's hung or broken. |
 | Services were slow/unhealthy after a long `build` | Also check Azure CPU credits for the VM (`az vm get-instance-view` or the Azure portal's "CPU credits remaining" metric) — B-series burstable VMs throttle hard once credits are exhausted, and a long build is exactly what burns through them. |

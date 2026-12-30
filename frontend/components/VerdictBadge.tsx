@@ -18,6 +18,7 @@ const STATUS_STYLES: Record<SubmissionStatus, StatusStyle> = {
   MLE: { text: 'text-verdict-mle', border: 'border-verdict-mle', bg: 'bg-verdict-mle/10' },
   RE: { text: 'text-verdict-re', border: 'border-verdict-re', bg: 'bg-verdict-re/10' },
   CE: { text: 'text-verdict-ce', border: 'border-verdict-ce', bg: 'bg-verdict-ce/10' },
+  JE: { text: 'text-verdict-je', border: 'border-verdict-je', bg: 'bg-verdict-je/10' },
 };
 
 interface VerdictBadgeProps {
@@ -38,6 +39,7 @@ export function VerdictBadge({
   variant = 'stamp',
 }: VerdictBadgeProps) {
   const details: string[] = [];
+  if (status === 'JE') details.push('Judge error, not your fault');
   if (typeof failedTestIndex === 'number') details.push(`test #${failedTestIndex}`);
   if (typeof execTimeMs === 'number') details.push(`${execTimeMs}ms`);
   const label = details.length ? `${status} (${details.join(', ')})` : status;

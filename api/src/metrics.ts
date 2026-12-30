@@ -110,7 +110,7 @@ export async function getWorkerHeartbeat(): Promise<WorkerHeartbeat> {
   return { alive: ageMs < HEARTBEAT_FRESH_MS, ageMs };
 }
 
-const VERDICT_TYPES = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE'] as const;
+const VERDICT_TYPES = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'] as const;
 
 export async function collectMetrics() {
   const [verdictsPerMinEntries, runsPerMin, judgeLatency, queueCounts, cacheHitPerMin, cacheMissPerMin, tokensToday, worker] =

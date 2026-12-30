@@ -1,7 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useSocket } from './SocketProvider';
+import { createRefetchScheduler } from '@/lib/refetchScheduler';
 import { getContestLeaderboard, getContestLeaderboardUserCells } from '@/lib/api';
 import type { ContestAnnouncementEvent, LeaderboardCell as LeaderboardCellData, LeaderboardClientEvent, LeaderboardResponse } from '@/lib/types';
 import { LeaderboardCell } from './LeaderboardCell';
@@ -27,37 +28,53 @@ export function ContestLeaderboard({ contestId }: { contestId: string }) {
   // inline on the row itself and never touch this.
   const [expandedCells, setExpandedCells] = useState<Record<string, CellsState>>({});
 
-  const refetch = useCallback(() => {
-    getContestLeaderboard(contestId)
-      .then(setData)
-      .catch(() => setError('Failed to load leaderboard'));
-  }, [contestId]);
-
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-
   // Joins the contest room for as long as this component is mounted; leaderboard:update is
   // treated purely as a "go refetch REST" signal, never rendered directly — same philosophy
   // as the problem-solving page's verdict handling (REST is truth, sockets are notifications).
   useEffect(() => {
-    if (!socket) return;
-    socket.emit('contest:join', { contestId });
+    let mounted = true;
+    const scheduler = createRefetchScheduler(async () => {
+      try {
+        const latest = await getContestLeaderboard(contestId);
+        if (!mounted) return;
+        setData(latest);
+        setError(null);
+      } catch {
+        if (mounted) setError('Failed to load leaderboard');
+      }
+    });
+    scheduler.now();
 
+    function join() {
+      socket?.emit('contest:join', { contestId });
+    }
+    // The server forgets rooms when a connection drops, and updates may have been missed.
+    function handleReconnect() {
+      join();
+      scheduler.soon();
+    }
     function handleUpdate(payload: LeaderboardClientEvent) {
-      if (payload.contestId === contestId) void refetch();
+      if (payload.contestId === contestId) scheduler.soon();
     }
     function handleAnnouncement(payload: ContestAnnouncementEvent) {
       if (payload.contestId === contestId) setAnnouncement(payload.message);
     }
-    socket.on('leaderboard:update', handleUpdate);
-    socket.on('contest:announcement', handleAnnouncement);
+    if (socket) {
+      if (socket.connected) join(); // otherwise the connect event does it
+      socket.on('connect', handleReconnect);
+      socket.on('leaderboard:update', handleUpdate);
+      socket.on('contest:announcement', handleAnnouncement);
+    }
     return () => {
+      mounted = false;
+      scheduler.stop();
+      if (!socket) return;
       socket.emit('contest:leave', { contestId });
+      socket.off('connect', handleReconnect);
       socket.off('leaderboard:update', handleUpdate);
       socket.off('contest:announcement', handleAnnouncement);
     };
-  }, [socket, contestId, refetch]);
+  }, [socket, contestId]);
 
   function toggleRow(userId: string) {
     if (expandedCells[userId] !== undefined) {
@@ -74,7 +91,8 @@ export function ContestLeaderboard({ contestId }: { contestId: string }) {
       .catch(() => setExpandedCells((prev) => ({ ...prev, [userId]: 'error' })));
   }
 
-  if (error) return <ErrorState message={error} />;
+  // A failed refetch keeps the standings already shown; the next update tries again.
+  if (error && !data) return <ErrorState message={error} />;
   if (!data) {
     return (
       <div className="flex flex-col gap-2">

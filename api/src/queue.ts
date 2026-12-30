@@ -25,17 +25,27 @@ export interface RunJobData {
 const connection = { url: process.env.REDIS_URL || 'redis://127.0.0.1:6379', enableOfflineQueue: false };
 
 // Retries cover infrastructure failures only (Docker, MinIO or Mongo briefly unavailable): every
-// verdict, including CE and RE, is a successful job. Set on the queue rather than per add() so
-// the submit route and recover-stalled-submissions.ts can't drift. After the last attempt the
-// worker sets the submission back to 'queued' (worker/src/submissionJob.ts).
+// verdict, including CE and RE, is a successful job. After the last attempt the worker sets the
+// submission back to 'queued' and the reconciler queues it again, until it is judged or gets JE
+// (worker/src/submissionJob.ts, reconciler.ts).
+//
+// Finished jobs are removed: BullMQ ignores an add() whose ID exists, so a failed one that was kept
+// would block the next round.
 export const submissionsQueue = new Queue<SubmissionJobData>('submissions', {
   connection,
   prefix: 'queue',
   defaultJobOptions: {
     attempts: 3,
     backoff: { type: 'exponential', delay: 5_000 },
+    removeOnComplete: true,
+    removeOnFail: true,
   },
 });
+
+/** The job's ID is the submission's, so a submission can't be queued twice. */
+export async function enqueueSubmission(submissionId: string): Promise<void> {
+  await submissionsQueue.add('judge', { submissionId }, { jobId: submissionId });
+}
 
 // Separate from `submissions` so a burst of Run requests can never delay real judging (or vice
 // versa) — see the Run-on-samples plan's Transport section for the full rationale. Deliberately

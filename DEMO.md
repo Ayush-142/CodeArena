@@ -72,10 +72,11 @@ nothing's judging yet (ARCHITECTURE.md §11). Bring Redis back:
 
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.production start redis
-docker compose -f docker-compose.prod.yml --env-file .env.production exec api node api/dist/scripts/recover-stalled-submissions.js
 ```
 
-Refresh — the stuck submission finishes judging normally. This is the one chapter worth stating
+Within about two minutes the stuck submission is judged, with no command: the API looks for lost
+submissions once a minute. To not wait, run
+`docker compose -f docker-compose.prod.yml --env-file .env.production exec api node api/dist/scripts/recover-stalled-submissions.js`. This is the one chapter worth stating
 plainly what it *used* to do: this exact path used to hang the request for minutes instead of
 degrading (both Redis clients the API uses now fail fast when disconnected rather than buffer
 and wait) — a real bug found and fixed while preparing this demo, not a hypothetical.
@@ -88,9 +89,8 @@ Submit this to any problem:
 int main() { while (1) fork(); }
 ```
 The sandbox's `--pids-limit=64` stops it from consuming host resources — `fork()` starts failing
-once the cap is hit, so the loop spins on failed forks until the worker's wall-clock timeout kills
-the container. Verdict comes back TLE or RE depending on exact timing — the point isn't which one,
-it's that **the worker process itself is never at risk**: this is a network-isolated,
+once the cap is hit, so the loop spins on failed forks until the wall-clock backstop ends it. The verdict is
+TLE, because the CPU time of all its processes counts together. The point is that **the worker process itself is never at risk**: this is a network-isolated,
 memory/CPU/pids-capped container running the program as an unprivileged user (§6), not the host —
 and a container that has seen a timeout or a leftover process is thrown away, never reused.
 

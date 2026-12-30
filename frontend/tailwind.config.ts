@@ -22,6 +22,7 @@ export default {
           tle: '#C98A3B',
           mle: '#C98A3B',
           ce: '#8A8F94',
+          je: '#8A8F94',
         },
       },
       fontFamily: {

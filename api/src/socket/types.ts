@@ -7,7 +7,7 @@ import type { AuthUser } from '../middleware/auth.js';
  */
 export interface VerdictClientEvent {
   submissionId: string;
-  verdict: string; // one of VERDICTS in api/src/models/Submission.ts: queued|running|AC|WA|TLE|MLE|RE|CE
+  verdict: string; // one of VERDICTS in api/src/models/Submission.ts: queued|running|AC|WA|TLE|MLE|RE|CE|JE
 }
 
 /**

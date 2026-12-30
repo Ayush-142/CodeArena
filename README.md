@@ -92,8 +92,11 @@ for the full reasoning and the alternative that was rejected.
 - **Queue decoupling** (§2, §5) — the API never runs user code; it only enqueues a job and
   returns `202` immediately. Judging throughput and API responsiveness scale independently.
 - **Sandbox flags are non-negotiable** (§6) — `--network=none`, memory/CPU/pids caps, an output cap,
-  the program run as an unprivileged user, worker-enforced wall-clock timeout. Never weakened for
-  convenience, including in CI. (A read-only root filesystem is planned, not yet in place.)
+  the program run as an unprivileged user, a CPU-time limit with a wall-clock backstop. Never
+  weakened for convenience, including in CI. (A read-only root filesystem is planned, not yet in place.)
+- **Time limits count CPU time** — a busy machine makes a program wait, and waiting is not the
+  program's fault. The judge reads the CPU time of all its processes and threads from the container's
+  cgroup, which the program can't change. See [Time limits](#time-limits).
 - **One run container per submission, reused only while clean** — tests share a container to
   avoid paying container start-up for each one. After a timeout, OOM, non-zero exit, or any
   leftover process or file, it is discarded and the next test gets a fresh one, so no test can
@@ -103,9 +106,19 @@ for the full reasoning and the alternative that was rejected.
   stuff."
 - **Push for speed, pull for correctness** (§8) — every socket event is a "go refetch" nudge; the
   REST response is always the source of truth. A dropped WebSocket message never corrupts state.
-- **Scoring idempotency via `ZINCRBY`** (§5, §7) — a worker-side idempotency flag
-  (`contestScored`) plus an atomic Redis increment means a BullMQ retry can never double-count a
-  contest score.
+- **Each API instance delivers to its own sockets** (§8) — every instance receives every `ch:*`
+  message from Redis and emits it only to the clients connected to it, so nobody gets an event twice.
+- **Scores are recalculated, not incremented** (§5, §7) — after each contest verdict the worker works
+  out that user's whole score from MongoDB and writes it with `ZADD`, under a per-contest Redis lock.
+  So the order in which verdicts arrive, parallel workers and repeated jobs can't change the result,
+  and live, rebuilt and final standings match. A `ready` marker keeps an incomplete board from being
+  shown after a Redis flush. Users with only CE or unjudged submissions aren't on the board.
+- **A score change costs the same for 10 or 1000 viewers** (§7, §8) — leaderboard updates go out at most
+  once a second per contest and API instance, browsers wait a random 0-1 s before refetching, and pages
+  of a running contest are cached in Redis under a random version that changes with every board change.
+  Only the default pages of 50 are cached, so requests for odd offsets or limits can't fill Redis.
+  The board is checked before a cached page is used, so an outdated one is never shown. With 200 viewers
+  and 20 accepted solutions in 2 s: 596 requests instead of 4000, and 64 MongoDB queries instead of 8000.
 - **Hint quota is a four-gate, refundable budget** (§9) — the entire deployed app shares a
   confirmed 20-requests/day Gemini quota; per-user, per-minute, and per-day gates all provisionally
   consume and refund on failure, and a content-addressed cache serves repeat failures for free.
@@ -113,12 +126,31 @@ for the full reasoning and the alternative that was rejected.
   never creates a `Submission` document, so it is *incapable* of scoring a contest or unlocking
   hints — not prevented by a check, prevented by having nothing to check.
 
+- **A submission can't get lost** (§5, §11) — MongoDB decides what must be judged. Once a minute, one
+  API instance queues every submission that has no verdict and no job again, for example after a Redis
+  outage. The job's ID is the submission's, so none is queued twice. A submission that crashes its worker in
+  three rounds gets `JE` ("Judge error, not your fault"). If judging fails in any other way, that also
+  takes 15 minutes (`JUDGE_ERROR_MIN_AGE_MS`), so a shorter outage of Docker or storage only delays
+  verdicts. `JE` never counts in a contest.
+
+- **Test files are cached by content** (§6) — seeding stores each file's SHA-256 in the problem. The
+  worker keeps files on disk under that hash and checks them after download, so a judged submission needs
+  no storage request, and a wrong file is a retried judge failure, never a wrong verdict.
+
 ## Scaling & performance
 
-The architecture is deliberately built so scaling out is a deployment change, not a code change
-— see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
+Workers and API instances can be added without code changes, because everything they share is in
+MongoDB and Redis. That needed work in the code first: scoring used to depend on the order of the
+verdicts. `npm run verify:scaling` checks it with two workers and two API instances — see [ARCHITECTURE.md §12](ARCHITECTURE.md#12-scaling-story-deploy-level-not-code-level) for the
 full 10x/100x/beyond story. It was previously deployed on a single Azure B2s VM (2 vCPU / 4GB RAM)
 running every service via Docker Compose — see [DEPLOY.md](DEPLOY.md).
+
+**Several API instances need sticky sessions.** Socket.io connects with HTTP long-polling before it
+switches to WebSocket, and all requests of one session must reach the same instance; any other one
+answers `400 Session ID unknown`. Configure the load balancer to send each client to the same instance
+(for example by cookie). The alternative is to allow only the `websocket` transport in the frontend,
+which has no fallback where WebSockets are blocked. The production setup in this repo runs one API
+instance, so it needs neither.
 
 ### Before/after: judge worker
 
@@ -260,12 +292,47 @@ Open `http://localhost:3000` and log in as `alice` / `DemoPass123`. `/styleguide
 design-system reference. AI hints need a real `GEMINI_API_KEY` in `api/.env`; everything else works
 without one. `docker compose down` stops the databases.
 
-After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes a
-couple of minutes and needs only the judge image, no Mongo/Redis/storage):
+After changing the judge sandbox, check it against real Docker (manual, not part of CI; takes about
+five minutes and needs only the judge image, no Mongo/Redis/storage):
 
 ```bash
 npm run verify:sandbox --workspace worker
 ```
+
+After changing contest scoring, the queue, test files or sockets, check them with two workers and two API
+instances (manual, not part of CI; takes about five minutes). It starts its own MongoDB, Redis and storage on ports
+13001 to 13004 and 13011, needs the judge image, and removes everything afterwards:
+
+```bash
+npm run verify:scaling                      # everything
+npm run verify:scaling -- --only=scoring    # one group; the script's header lists them
+```
+
+### Time limits
+
+The worker needs Docker on a cgroup v2 host and refuses to start without it (`docker info` shows
+`Cgroup Version: 2`).
+
+| | CPU time | Wall-clock backstop | Over the limit |
+|---|---|---|---|
+| Program | the problem's limit | 3 x the limit + 2 s | TLE |
+| `g++` | 20 s | 60 s | CE |
+
+A busy loop is stopped 0.25 to 1.25 s of CPU time after its limit, because the kernel limit that stops
+it counts whole seconds. Programs that sleep, hang or use several processes run until the backstop.
+
+The `g++` limits are set by `COMPILE_CPU_LIMIT_SECONDS` and `COMPILE_WALL_LIMIT_MS`. They replace
+`COMPILE_TIMEOUT_MS`; the worker exits at startup if that is still set, or if any limit is invalid.
+
+**The backstop is a trade-off.** A program with a 1 s limit can occupy the worker for 5 s by sleeping.
+Raising `WALL_LIMIT_FACTOR` or `WALL_LIMIT_EXTRA_MS` makes that longer. Lowering them makes a false TLE
+more likely on a busy machine: with the defaults, a program at its limit needs about a third of a CPU,
+or a little less.
+
+**Keep `JUDGE_CONCURRENCY` no higher than the number of CPUs.** More submissions than CPUs don't finish
+sooner, and each gets a smaller share, which brings the backstop closer. Sharing a CPU also raises CPU
+time itself, through shared caches and hyper-threads, so a solution very close to its limit can still
+fail on an overloaded machine.
 
 ### Benchmark the judge worker
 

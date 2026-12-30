@@ -14,6 +14,9 @@ const testcaseSchema = new Schema(
     key: { type: String, required: true },
     inputKey: { type: String, required: true },
     outputKey: { type: String, required: true },
+    // Hex SHA-256 of the files, stored by seeding. Without them the worker has to ask storage for ETags.
+    inputSha256: { type: String },
+    outputSha256: { type: String },
   },
   { _id: false },
 );

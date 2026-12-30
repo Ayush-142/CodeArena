@@ -3,6 +3,8 @@ import mongoose from 'mongoose';
 import { Contest } from '../models/Contest.js';
 import { Problem } from '../models/Problem.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
+import { redisClient } from '../redis/client.js';
+import { invalidateBoard } from '../contests/leaderboard.js';
 import { AppError, asyncHandler, isMongoDuplicateKeyError } from '../middleware/errors.js';
 
 export const adminContestsRouter = Router();
@@ -140,12 +142,14 @@ adminContestsRouter.put(
     }
 
     if (startAt !== undefined) {
-      if (contestHasStarted) {
-        throw new AppError(409, 'CONTEST_ALREADY_STARTED', 'startAt is only editable before the contest starts');
-      }
       const startDate = new Date(startAt as string);
       if (typeof startAt !== 'string' || Number.isNaN(startDate.getTime())) {
         throw new AppError(400, 'VALIDATION_ERROR', 'startAt must be a parseable date');
+      }
+      // The saved value is accepted again: if the invalidation below failed after an edit that
+      // started the contest, repeating that request must get it done.
+      if (contestHasStarted && startDate.getTime() !== contest.startAt.getTime()) {
+        throw new AppError(409, 'CONTEST_ALREADY_STARTED', 'startAt is only editable before the contest starts');
       }
       contest.startAt = startDate;
     }
@@ -171,6 +175,9 @@ adminContestsRouter.put(
     }
 
     await contest.save();
+    // Which submissions count, and their minutes, depend on the contest's times. Not only when those
+    // changed: if this fails, sending the same request again must still get it done.
+    await invalidateBoard(redisClient, contest._id.toString());
     res.json(contest);
   }),
 );

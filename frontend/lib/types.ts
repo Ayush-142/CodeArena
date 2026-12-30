@@ -45,7 +45,7 @@ export interface ProblemDetail {
 }
 
 // api/src/models/Submission.ts VERDICTS
-export type SubmissionStatus = 'queued' | 'running' | 'AC' | 'WA' | 'TLE' | 'MLE' | 'RE' | 'CE';
+export type SubmissionStatus = 'queued' | 'running' | 'AC' | 'WA' | 'TLE' | 'MLE' | 'RE' | 'CE' | 'JE';
 
 // api/src/routes/problems.ts GET /:slug/submissions
 export interface SubmissionHistoryItem {

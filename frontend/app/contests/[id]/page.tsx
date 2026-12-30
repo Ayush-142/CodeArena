@@ -24,7 +24,7 @@ import { useRunOnSamples } from '@/lib/useRunOnSamples';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { ErrorState } from '@/components/ui/ErrorState';
 
-const TERMINAL_STATUSES: SubmissionStatus[] = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE'];
+const TERMINAL_STATUSES: SubmissionStatus[] = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'];
 
 interface SubmissionView {
   status: SubmissionStatus;

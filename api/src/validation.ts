@@ -23,3 +23,13 @@ export function validateCodeSubmission(input: { code: unknown; language: unknown
   }
   return { code, language };
 }
+
+/** An optional whole number (0 or more) from the query string. Anything else is a 400, not a silent default. */
+export function wholeNumberQuery(name: string, value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  const number = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(number)) {
+    throw new AppError(400, 'VALIDATION_ERROR', `${name} must be a whole number`);
+  }
+  return number;
+}
