@@ -22,3 +22,6 @@ BUGLOG.md
 # Written by scripts/seed-bots.ts and simulate-contest.ts --load; the first holds session tokens
 scripts/bot-tokens.json
 scripts/last-run-submission-ids.json
+
+# Trial runs of the benchmarks: they check the scripts and prove nothing about the worker
+scripts/results/*-trial*

@@ -1,6 +1,6 @@
-# Isolated stack for local-benchmark.ts and step-timings.ts, which supply every BENCH_* variable. Not
-# meant to be started by hand. Memory limits match docker-compose.prod.yml. Ports are published on the
-# loopback interface only, and data volumes belong to this project alone.
+# Isolated stack for local-benchmark.ts, small-benchmark.ts and step-timings.ts, which supply every
+# BENCH_* variable. Not meant to be started by hand. Memory limits match docker-compose.prod.yml.
+# Ports are published on the loopback interface only, and data volumes belong to this project alone.
 name: codearena-bench
 
 services:
@@ -34,6 +34,7 @@ services:
     image: pgsty/silo:RELEASE.2026-12-26T00-00-00Z@sha256:4689ceceda2aa0fd266c3c25036442a5c3af47abff78598a29c6df567c0942b8
     mem_limit: 512m
     command: server /data
+    ports: ['127.0.0.1:${BENCH_MINIO_PORT}:9000']
     volumes: ['minio-data:/data']
     environment: { MINIO_ROOT_USER: minioadmin, MINIO_ROOT_PASSWORD: minioadmin }
     healthcheck:

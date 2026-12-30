@@ -90,6 +90,7 @@ export function configureStack(apiPort: number, redisPort: number, workerImage: 
     BENCH_API_PORT: String(apiPort),
     BENCH_REDIS_PORT: String(redisPort),
     BENCH_MONGO_PORT: String(redisPort + 1),
+    BENCH_MINIO_PORT: String(redisPort + 2),
     BENCH_JWT_SECRET: jwtSecret,
     BENCH_WORKER_IMAGE: workerImage,
     BENCH_JUDGE_CONCURRENCY: String(concurrency),
@@ -192,7 +193,9 @@ export const resetRedis = () => compose('exec', '-T', 'redis', 'redis-cli', 'FLU
 
 /** Runs a script's main(), stopping it cleanly on Ctrl+C: its `finally` then does the cleanup. */
 export async function runMain(main: () => Promise<void>): Promise<void> {
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  // SIGHUP is the terminal closing. Its output is gone then, which must not stop the cleanup.
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.on(signal, () => {
       if (interrupted) return;
       interrupted = true;

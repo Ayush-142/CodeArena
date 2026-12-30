@@ -254,14 +254,21 @@ npm run benchmark:local                              # the full comparison
 npm run benchmark:local -- --minutes=1 --rounds=1    # a quick trial
 npm run benchmark:local -- --cleanup                 # only needed if a run was force-killed
 npm run timings:local                                # time per judging step, old and new worker
+npm run benchmark:small                              # resumable comparison for a 2-core / 8 GB machine
+npm run benchmark:small -- --trial                   # one short round, estimates the full duration
 ```
 
-Both compare the worker from before the reusable sandbox (a fixed commit) with the one in your
+All compare the worker from before the reusable sandbox (a fixed commit) with the one in your
 checkout; `benchmark:local` also takes `--base=<commit>`. They need only Docker and `npm install`:
-they start their own stack, on ports 13001 to 13003, and remove it afterwards without touching other
+they start their own stack, on ports 13001 to 13004, and remove it afterwards without touching other
 containers or volumes. `benchmark:local` refuses a non-local `BASE_URL`. Results go to
 `scripts/results/`. Allow about 2 hours for the full comparison, and close other programs first: low
 memory makes the results noise.
+
+`benchmark:small` needs no API or bots: it queues the same 30 submissions for the old worker and for
+this one at concurrency 1 and 2, in 5 rounds, then compares old and new on a synthetic 50-test
+problem. It saves after every run; after a Ctrl+C, the same command continues where it stopped. It
+needs 2 GB of available memory before each run and a clean checkout of what it measures.
 
 ### GitHub Codespaces
 
