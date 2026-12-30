@@ -296,7 +296,10 @@ async function main(): Promise<void> {
   }
 
   const git = (...args: string[]) => capture('git', args);
-  const [branchSha, baseSha] = await Promise.all([git('rev-parse', 'HEAD'), git('rev-parse', `${BASE_REF}^{commit}`)]);
+  // A fresh clone of another branch (e.g. a Codespace) has origin/main but no local main.
+  const resolveBase = () =>
+    git('rev-parse', '--verify', `${BASE_REF}^{commit}`).catch(() => git('rev-parse', '--verify', `origin/${BASE_REF}^{commit}`));
+  const [branchSha, baseSha] = await Promise.all([git('rev-parse', 'HEAD'), resolveBase()]);
   // Results are only meaningful for a known version of the code.
   const dirty = await git('status', '--porcelain', '--', 'api', 'worker', 'problems', 'package-lock.json', 'scripts');
   if (dirty) log(`[warn] uncommitted changes are included in this benchmark:\n${dirty}`);
