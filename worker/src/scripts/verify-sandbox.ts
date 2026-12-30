@@ -399,6 +399,12 @@ async function busyMachine(): Promise<void> {
     check('0.8 s of CPU with a 1 s limit is AC on a busy machine', near.verdict === 'AC', near);
     const loop = await judge('int main() { for (;;); }', limits, one);
     check('busy loop is still TLE on a busy machine', loop.verdict === 'TLE', loop);
+    // Would be over 1 s, and TLE, if the CPU use of the other containers were counted.
+    await withSandbox('#include <unistd.h>\nint main() { sleep(1); }', async (sandbox) => {
+      const idle = await sandbox.run('');
+      const ok = idle.kind === 'exited' && idle.execTimeMs !== undefined && idle.execTimeMs < 200;
+      check("CPU time of other busy containers isn't counted", ok, idle);
+    });
   });
 }
 

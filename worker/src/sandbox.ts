@@ -259,8 +259,11 @@ function createSandboxContainer(memoryLimitMb: number, keepAlive: number) {
       NanoCpus: 1_000_000_000, // 1 CPU
       NetworkMode: 'none',
       PidsLimit: 64, // caps fork-bombs
+      // The wrapper reads this container's CPU use from /sys/fs/cgroup/cpu.stat. A daemon can be set
+      // to use the host's namespace by default, where that file covers the whole machine.
+      CgroupnsMode: 'private',
       AutoRemove: false,
-    },
+    } as Docker.HostConfig & { CgroupnsMode: 'private' }, // missing from dockerode's types
   });
 }
 
