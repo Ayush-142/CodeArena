@@ -113,6 +113,11 @@ for the full reasoning and the alternative that was rejected.
   So the order in which verdicts arrive, parallel workers and repeated jobs can't change the result,
   and live, rebuilt and final standings match. A `ready` marker keeps an incomplete board from being
   shown after a Redis flush. Users with only CE or unjudged submissions aren't on the board.
+- **A score change costs the same for 10 or 1000 viewers** (§7, §8) — leaderboard updates go out at most
+  once a second per contest and API instance, browsers wait a random 0-1 s before refetching, and pages
+  of a running contest are cached in Redis under a random version that changes with every board change.
+  The board is checked before a cached page is used, so an outdated one is never shown. With 200 viewers
+  and 20 accepted solutions in 2 s: 596 requests instead of 4000, and 64 MongoDB queries instead of 8000.
 - **Hint quota is a four-gate, refundable budget** (§9) — the entire deployed app shares a
   confirmed 20-requests/day Gemini quota; per-user, per-minute, and per-day gates all provisionally
   consume and refund on failure, and a content-addressed cache serves repeat failures for free.

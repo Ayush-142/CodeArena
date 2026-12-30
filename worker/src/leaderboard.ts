@@ -103,6 +103,9 @@ export function scoreUser(submissions: ScoredSubmission[], startAt: Date): UserS
 //                          and an empty board has it, so it isn't rebuilt on every read
 //   lb:{id}:lock           holder's token; serialises score updates, rebuilds and finalization
 //   lb:{id}:invalidations  counts verdicts that could not be written to the board
+//   lb:{id}:version        a new random value with every change of the board; cached pages are stored
+//                          under it (livePage.ts in the API). Not a counter: that would restart after
+//                          a Redis flush and could match a page from before it
 //
 // MongoDB is always read after taking the lock, so a later holder sees every verdict an earlier
 // one saw. Each write checks the token in the same script: a process that paused until its lock
@@ -112,7 +115,7 @@ export function scoreUser(submissions: ScoredSubmission[], startAt: Date): UserS
 export interface BoardRedis {
   set(key: string, value: string, options: { NX: true; PX: number }): Promise<string | null>;
   get(key: string): Promise<string | null>;
-  exists(key: string): Promise<number>;
+  exists(keys: string[]): Promise<number>;
   eval(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
 }
 
@@ -123,6 +126,7 @@ export const boardKey = (contestId: string) => `lb:${contestId}`;
 const readyKey = (contestId: string) => `lb:${contestId}:ready`;
 const lockKey = (contestId: string) => `lb:${contestId}:lock`;
 const invalidationsKey = (contestId: string) => `lb:${contestId}:invalidations`;
+const versionKey = (contestId: string) => `lb:${contestId}:version`;
 
 const RELEASE = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 
@@ -141,14 +145,20 @@ export async function unlockBoard(redis: BoardRedis, contestId: string, token: s
 export const lockRetryPause = () => new Promise<void>((resolve) => setTimeout(resolve, 20 + Math.random() * 40));
 
 export async function isBoardReady(redis: BoardRedis, contestId: string): Promise<boolean> {
-  return (await redis.exists(readyKey(contestId))) === 1;
+  return (await redis.exists([readyKey(contestId), versionKey(contestId)])) === 2;
+}
+
+/** Read this before reading the board, so that an old page is never stored under a newer version. */
+export async function boardVersion(redis: BoardRedis, contestId: string): Promise<string | null> {
+  return redis.get(versionKey(contestId));
 }
 
 const SET_SCORE = `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 'lock-lost' end
 if redis.call('EXISTS', KEYS[2]) == 0 then return 'not-ready' end
-if redis.call('ZADD', KEYS[3], 'CH', ARGV[2], ARGV[3]) == 1 then return 'changed' end
-return 'unchanged'`;
+if redis.call('ZADD', KEYS[3], 'CH', ARGV[2], ARGV[3]) == 0 then return 'unchanged' end
+redis.call('SET', KEYS[4], ARGV[4])
+return 'changed'`;
 
 export type SetScoreResult = 'changed' | 'unchanged' | 'not-ready' | 'lock-lost';
 
@@ -160,8 +170,8 @@ export async function setBoardScore(
   standing: UserStanding,
 ): Promise<SetScoreResult> {
   return (await redis.eval(SET_SCORE, {
-    keys: [lockKey(contestId), readyKey(contestId), boardKey(contestId)],
-    arguments: [token, String(packScore(standing.solvedCount, standing.penaltyMinutes)), userId],
+    keys: [lockKey(contestId), readyKey(contestId), boardKey(contestId), versionKey(contestId)],
+    arguments: [token, String(packScore(standing.solvedCount, standing.penaltyMinutes)), userId, randomUUID()],
   })) as SetScoreResult;
 }
 
@@ -185,16 +195,19 @@ const REPLACE = `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 if (redis.call('GET', KEYS[2]) or '0') ~= ARGV[2] then return 0 end
 redis.call('DEL', KEYS[4])
-for i = 4, #ARGV, 2 do redis.call('ZADD', KEYS[4], ARGV[i], ARGV[i + 1]) end
+for i = 5, #ARGV, 2 do redis.call('ZADD', KEYS[4], ARGV[i], ARGV[i + 1]) end
 redis.call('SET', KEYS[3], '1')
+redis.call('SET', KEYS[5], ARGV[4])
 if ARGV[3] ~= '0' then
   for i = 2, 4 do redis.call('EXPIRE', KEYS[i], ARGV[3]) end
+  redis.call('DEL', KEYS[5])
 end
 return 1`;
 
 /**
  * Writes the whole board and marks it ready. Returns false, having changed nothing, if the lock was
  * lost or the board was invalidated since readInvalidations(): read MongoDB again in that case.
+ * ttlSeconds is for the board of a finalized contest, which has no version: its pages aren't cached.
  */
 export async function replaceBoard(
   redis: BoardRedis,
@@ -206,8 +219,8 @@ export async function replaceBoard(
 ): Promise<boolean> {
   const members = rows.flatMap((row) => [String(packScore(row.solvedCount, row.penaltyMinutes)), row.userId]);
   const replaced = await redis.eval(REPLACE, {
-    keys: [lockKey(contestId), invalidationsKey(contestId), readyKey(contestId), boardKey(contestId)],
-    arguments: [token, invalidations, String(ttlSeconds), ...members],
+    keys: [lockKey(contestId), invalidationsKey(contestId), readyKey(contestId), boardKey(contestId), versionKey(contestId)],
+    arguments: [token, invalidations, String(ttlSeconds), randomUUID(), ...members],
   });
   return replaced === 1;
 }

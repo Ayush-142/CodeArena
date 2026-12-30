@@ -16,6 +16,7 @@ import {
   type StandingsCell,
   type UserStanding,
 } from './leaderboard.js';
+import { shareLoad } from './shareLoad.js';
 import { integrityQueue } from '../queue.js';
 import { env } from '../config/env.js';
 import { logger } from '../logger.js';
@@ -97,8 +98,6 @@ export async function computeUserStandingsCells(
 // Longer than LOCK_TTL_MS, so that a process that died holding the lock doesn't fail any read.
 const BOARD_WAIT_MS = LOCK_TTL_MS + 5_000;
 
-const rebuilding = new Map<string, Promise<'ready' | 'finalized'>>();
-
 /**
  * Makes sure the live board is complete before it is read, rebuilding it from MongoDB if its ready
  * marker is missing (after a Redis flush, an invalidation, or simply before the first read).
@@ -108,12 +107,7 @@ const rebuilding = new Map<string, Promise<'ready' | 'finalized'>>();
 export async function ensureBoardReady(contestId: string): Promise<'ready' | 'finalized'> {
   if (await isBoardReady(redisClient, contestId)) return 'ready';
   // Every viewer refetches at once, so requests in this process share one rebuild.
-  let current = rebuilding.get(contestId);
-  if (!current) {
-    current = rebuildBoard(contestId).finally(() => rebuilding.delete(contestId));
-    rebuilding.set(contestId, current);
-  }
-  return current;
+  return shareLoad(`rebuild:${contestId}`, () => rebuildBoard(contestId));
 }
 
 async function rebuildBoard(contestId: string): Promise<'ready' | 'finalized'> {
@@ -166,7 +160,11 @@ const FINALIZE_GRACE_MS = 10 * 60 * 1000; // 10 minutes past endAt
 
 const FINAL_BOARD_TTL_SECONDS = 86_400; // kept briefly for continuity, not authoritative
 
-export async function tryFinalizeContest(contestId: string): Promise<boolean> {
+/** Every viewer refetches when a contest ends, so requests in this process share one attempt. */
+export const tryFinalizeContest = (contestId: string): Promise<boolean> =>
+  shareLoad(`finalize:${contestId}`, () => finalizeContest(contestId));
+
+async function finalizeContest(contestId: string): Promise<boolean> {
   // Without the lock first, so that readers waiting for the last verdicts don't compete for it.
   const outcome = await checkFinalizable(contestId);
   if (typeof outcome === 'boolean') return outcome;

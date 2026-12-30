@@ -3,7 +3,7 @@
 // real API and two real worker processes from source. Not part of CI, which has no infrastructure.
 //
 //   npm run verify:scaling                         everything, about two minutes
-//   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, sockets, edits, realJudge
+//   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, pageCache, fanout, sockets, edits, realJudge
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
 //
 // Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge, which needs
@@ -17,10 +17,12 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import mongoose from 'mongoose';
 import type { Socket } from 'socket.io-client';
+import { invalidateBoard } from '../api/src/contests/leaderboard.js';
 import { Contest } from '../api/src/models/Contest.js';
 import { Problem } from '../api/src/models/Problem.js';
 import { Submission } from '../api/src/models/Submission.js';
 import { User } from '../api/src/models/User.js';
+import { createRefetchScheduler } from '../frontend/lib/refetchScheduler.js';
 import {
   ROOT, TEMP_PREFIX, TEMP_ROOT, TSX_LOADER,
   arg, assertLocalDocker, assertNoLeftovers, cleanup, compose, configureStack, isInterrupted, log, runMain, sleep,
@@ -165,14 +167,33 @@ async function standings(contestId: string, port = API_PORTS[0]): Promise<{ rows
   return { rows, isFinalized: body.isFinalized };
 }
 
+/** Runs body and counts the MongoDB queries that the two APIs made meanwhile. */
+async function apiQueries(body: () => Promise<unknown>, filter: object = {}): Promise<number> {
+  const db = mongoose.connection.db!;
+  await db.setProfilingLevel('all');
+  const from = new Date();
+  try {
+    await body();
+  } finally {
+    await db.setProfilingLevel('off');
+  }
+  return db.collection('system.profile').countDocuments({ ts: { $gte: from }, appName: /^api/, ...filter });
+}
+
 /** Deletes everything about the contest's board, as a Redis flush would. */
 async function forgetBoard(contestId: string): Promise<void> {
   const keys = await redis.keys(`lb:${contestId}*`);
   if (keys.length) await redis.del(keys);
 }
 
+/** Moves the contest's end in MongoDB and then invalidates its board, as the admin route does. */
+async function setEnd(contestId: string, endAt: number): Promise<void> {
+  await Contest.updateOne({ _id: contestId }, { $set: { endAt: new Date(endAt) } });
+  await invalidateBoard(redis, contestId);
+}
+
 async function finalStandings(contest: TestContest): Promise<Row[]> {
-  await Contest.updateOne({ _id: contest.id }, { $set: { endAt: new Date(Date.now() - 1000) } });
+  await setEnd(contest.id, Date.now() - 1000);
   const final = await standings(contest.id);
   if (!final.isFinalized) throw new Error('the contest was not finalized');
   return final.rows;
@@ -256,7 +277,7 @@ async function scoring(): Promise<void> {
   const [userId, other] = await createUsers(2);
   await submit(contest, [{ userId: other, problem: 0, minute: 1, verdict: 'AC' }]);
   await allJudged();
-  await Contest.updateOne({ _id: contest.id }, { $set: { endAt: new Date(contest.startAt + 60 * MINUTE) } });
+  await setEnd(contest.id, contest.startAt + 60 * MINUTE);
   const before = await standings(contest.id);
   const board = () => redis.zRangeWithScores(`lb:${contest.id}`, 0, -1);
   const boardBefore = await board();
@@ -282,13 +303,9 @@ async function flush(): Promise<void> {
 
   const empty = await createContest(1);
   await standings(empty.id);
-  await mongoose.connection.db!.setProfilingLevel('all');
-  const from = new Date();
-  for (let i = 0; i < 5; i++) await standings(empty.id, API_PORTS[i % 2]);
-  await mongoose.connection.db!.setProfilingLevel('off');
-  const reads = await mongoose.connection.db!.collection('system.profile').countDocuments({
-    ts: { $gte: from }, ns: 'codearena.submissions', 'command.filter.contestId': new mongoose.Types.ObjectId(empty.id),
-  });
+  const reads = await apiQueries(async () => {
+    for (let i = 0; i < 5; i++) await standings(empty.id, API_PORTS[i % 2]);
+  }, { ns: 'codearena.submissions' });
   check('empty board is not rebuilt on every read', reads === 0, { rebuildsIn5Reads: reads });
 
   if (CODE !== ROOT) return; // the check below steers this checkout's own rebuild
@@ -328,17 +345,157 @@ async function flush(): Promise<void> {
   });
 }
 
+// Resolved from the api workspace, which is where these are dependencies.
+const requireFromApi = createRequire(join(ROOT, 'api/package.json'));
+const { io } = requireFromApi('socket.io-client') as typeof import('socket.io-client');
+const jwt = requireFromApi('jsonwebtoken') as { sign(payload: object, secret: string): string };
+const cookieOf = (userId: string, isAdmin = false) => `token=${jwt.sign({ userId, handle: 'h', isAdmin }, JWT_SECRET)}`;
+
+/** Changes the contest through the second API. Times are minutes from its original start. */
+async function edit(contest: TestContest, times: { startAt?: number; endAt?: number }): Promise<number> {
+  const body = Object.fromEntries(
+    Object.entries(times).map(([key, minute]) => [key, new Date(contest.startAt + minute * MINUTE).toISOString()]));
+  const res = await fetch(`http://127.0.0.1:${API_PORTS[1]}/api/admin/contests/${contest.id}`, {
+    method: 'PUT', headers: { cookie: cookieOf(contest.id, true), 'content-type': 'application/json' }, body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return res.status;
+}
+
+/** Pages of the leaderboard stay in Redis for some seconds. None may be used after a change. */
+async function pageCache(): Promise<void> {
+  const contest = await createContest(2);
+  const [first, second] = await createUsers(2);
+  const show = async (port: number) => {
+    const { rows, isFinalized } = await standings(contest.id, port);
+    return `${rows.map((row) => `${row.userId === first ? 'first' : 'second'} ${row.solvedCount}/${row.penaltyMinutes}`).join(', ')}${isFinalized ? ' final' : ''}`;
+  };
+  const both = async () => [await show(API_PORTS[0]), await show(API_PORTS[1])];
+  const pageKeys = () => redis.keys(`lb:${contest.id}:page:*`);
+  const same = (text: string) => [text, text];
+
+  await standings(contest.id);
+  await submit(contest, [{ userId: first, problem: 0, minute: 10, verdict: 'AC' }]);
+  await allJudged();
+  const before = await both();
+  let cached: string[] = [];
+  const queries = await apiQueries(async () => (cached = [...await both(), ...await both()]));
+  check('cached page: 4 more reads of 2 APIs make no MongoDB query', queries === 0 && isDeepStrictEqual([...before, ...cached], Array(6).fill('first 1/10')), { queries, cached });
+
+  await submit(contest, [{ userId: second, problem: 0, minute: 5, verdict: 'AC' }]);
+  await allJudged();
+  const changed = await both();
+  check('score change while a page is cached: the next read shows it', isDeepStrictEqual(changed, same('second 1/5, first 1/10')), changed);
+
+  // A page from before the flush is put back, as an API that was just storing one would do.
+  const pages = await Promise.all((await pageKeys()).map(async (key) => [key, (await redis.get(key))!] as const));
+  await redis.flushAll();
+  await submit(contest, [{ userId: first, problem: 1, minute: 20, verdict: 'AC' }]);
+  await allJudged();
+  for (const [key, value] of pages) await redis.set(key, value);
+  const flushed = await both();
+  check('Redis flush while pages are cached: the next read is correct, even if old pages come back',
+    pages.length > 0 && isDeepStrictEqual(flushed, same('first 2/30, second 1/5')), { oldPages: pages.length, flushed });
+
+  // The second submission is ahead of the clock, so moving the end decides whether it counts.
+  await submit(contest, [{ userId: second, problem: 1, minute: 150, verdict: 'AC' }]);
+  await allJudged();
+  const edits: unknown[] = [await both()];
+  const alive: number[] = [];
+  for (const endAt of [140, 170, 100]) {
+    edits.push(await edit(contest, { endAt }));
+    alive.push((await pageKeys()).length); // pages of the old board, still there when it is read again
+    edits.push(await both());
+  }
+  check('contest times edited while pages are cached: the next read is correct, also once the contest is over',
+    alive.every((n) => n > 0) && isDeepStrictEqual(edits, [
+      same('first 2/30, second 2/155'), 200, same('first 2/30, second 1/5'), 200, same('first 2/30, second 2/155'),
+      200, same('first 2/30, second 1/5 final'),
+    ]), { edits, oldPages: alive });
+}
+
+/** 200 viewers, 20 accepted solutions in 2 seconds, then the end of the contest. */
+async function fanout(): Promise<void> {
+  const VIEWERS = 200;
+  const SOLVERS = 20;
+  const contest = await createContest(1);
+  const [viewers, solvers] = [await createUsers(VIEWERS), await createUsers(SOLVERS)];
+  await standings(contest.id);
+  // The page's own scheduler, or what the page did before it had one.
+  const spread = existsSync(join(CODE, 'frontend/lib/refetchScheduler.ts'));
+  let requests = 0;
+  let open = 0;
+  let events = 0;
+  const clients = await Promise.all(viewers.map(async (userId, i) => {
+    const url = `http://127.0.0.1:${API_PORTS[i % 2]}`;
+    const headers = { cookie: cookieOf(userId) };
+    const client = { shown: undefined as { rows: Row[]; isFinalized: boolean } | undefined, stop: () => {} };
+    const refetch = async () => {
+      requests++;
+      open++;
+      try {
+        const res = await fetch(`${url}/api/contests/${contest.id}/leaderboard`, { headers });
+        if (res.ok) client.shown = (await res.json()) as typeof client.shown;
+      } finally {
+        open--;
+      }
+    };
+    const scheduler = createRefetchScheduler(refetch);
+    const socket: Socket = io(url, { extraHeaders: headers, transports: ['websocket'], forceNew: true });
+    socket.on('leaderboard:update', () => {
+      events++;
+      if (spread) scheduler.soon();
+      else void refetch().catch(() => {});
+    });
+    await new Promise<void>((done, fail) => {
+      socket.once('connect', done);
+      socket.once('connect_error', fail);
+    });
+    socket.emit('contest:join', { contestId: contest.id });
+    client.stop = () => {
+      scheduler.stop();
+      socket.disconnect();
+    };
+    return client;
+  }));
+  const settled = async () => {
+    for (let last = -1; last !== requests || open > 0; await sleep(2500)) last = requests; // longer than throttle + delay
+  };
+  const shows = (expected: { rows: Row[]; isFinalized: boolean }) => clients.filter(({ shown }) =>
+    shown?.isFinalized === expected.isFinalized && isDeepStrictEqual(shown.rows.map(({ userId, rank, solvedCount, penaltyMinutes }) => ({ userId, rank, solvedCount, penaltyMinutes })), expected.rows)).length;
+  try {
+    await sleep(300); // contest:join has no acknowledgement
+    const at = Date.now() + 200;
+    const burst = await apiQueries(async () => {
+      await submit(contest, solvers.map((userId, i) => ({ userId, problem: 0, minute: i, verdict: 'AC', at: at + i * 100 })));
+      await allJudged();
+      await settled();
+    });
+    const live = { ...await standings(contest.id), isFinalized: false };
+    const measured = { httpRequests: requests, mongoQueries: burst, updatesPerViewer: events / VIEWERS };
+    // At most 4 updates fit into the burst. A page costs two queries, once per change of the board and
+    // API, however many viewers there are.
+    check(`${VIEWERS} viewers, ${SOLVERS} ACs in 2 s: few requests and queries, and everyone sees the last score`,
+      shows(live) === VIEWERS && live.rows.length === SOLVERS && requests <= 4 * VIEWERS && burst <= 2 * API_PORTS.length * SOLVERS, { ...measured, upToDate: shows(live) });
+    [requests, events] = [0, 0];
+    const end = await apiQueries(async () => {
+      await finalStandings(contest);
+      await settled();
+    });
+    const final = await standings(contest.id);
+    check('the contest ends: every viewer ends on the final standings', final.isFinalized && shows(final) === VIEWERS,
+      { httpRequests: requests, mongoQueries: end, upToDate: shows(final) });
+  } finally {
+    for (const client of clients) client.stop();
+  }
+}
+
 async function sockets(): Promise<void> {
-  // Resolved from the api workspace, which is where these are dependencies.
-  const require = createRequire(join(ROOT, 'api/package.json'));
-  const { io } = require('socket.io-client') as typeof import('socket.io-client');
-  const jwt = require('jsonwebtoken') as { sign(payload: object, secret: string): string };
   const contest = await createContest(1);
   const [userId, other] = await createUsers(2);
   const events = ['verdict', 'leaderboard:update', 'contest:announcement', 'hint:chunk', 'hint:done', 'hint:error', 'run:result'];
   const connect = async (port: number, id: string) => {
-    const cookie = `token=${jwt.sign({ userId: id, handle: 'h', isAdmin: false }, JWT_SECRET)}`;
-    const socket: Socket = io(`http://127.0.0.1:${port}`, { extraHeaders: { cookie }, transports: ['websocket'], forceNew: true });
+    const socket: Socket = io(`http://127.0.0.1:${port}`, { extraHeaders: { cookie: cookieOf(id) }, transports: ['websocket'], forceNew: true });
     const received: Record<string, unknown[]> = Object.fromEntries(events.map((e) => [e, []]));
     for (const event of events) socket.on(event, (payload: unknown) => received[event].push(payload));
     await new Promise<void>((done, fail) => {
@@ -422,19 +579,7 @@ async function lostLock(): Promise<void> {
 
 /** An admin changes the contest's times while its board has scores, also with Redis down. */
 async function edits(): Promise<void> {
-  const jwt = createRequire(join(ROOT, 'api/package.json'))('jsonwebtoken') as { sign(payload: object, secret: string): string };
   const [early, late] = await createUsers(2);
-  const cookie = `token=${jwt.sign({ userId: early, handle: 'h', isAdmin: true }, JWT_SECRET)}`;
-  /** Edits through one API; the boards are read from the other. Times are minutes from startAt. */
-  const edit = async (contest: TestContest, times: { startAt?: number; endAt?: number }) => {
-    const body = Object.fromEntries(
-      Object.entries(times).map(([key, minute]) => [key, new Date(contest.startAt + minute * MINUTE).toISOString()]));
-    const res = await fetch(`http://127.0.0.1:${API_PORTS[1]}/api/admin/contests/${contest.id}`, {
-      method: 'PUT', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10_000),
-    });
-    return res.status;
-  };
   const show = async (contest: TestContest) => {
     const { rows, isFinalized } = await standings(contest.id);
     return `${score(rows, early)}; ${score(rows, late)}${isFinalized ? '; final' : ''}`;
@@ -512,7 +657,7 @@ async function realJudge(): Promise<void> {
 
 async function main(): Promise<void> {
   const only = arg('only')?.split(',');
-  const groups = { races, scoring, flush, lostLock, sockets, edits, realJudge };
+  const groups = { races, scoring, flush, lostLock, pageCache, fanout, sockets, edits, realJudge };
   const unknown = only?.filter((name) => !(name in groups));
   if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
   const wanted = (name: string) => !only || only.includes(name);
@@ -531,10 +676,14 @@ async function main(): Promise<void> {
     queue = await import('../api/src/queue.js');
     redis = (await import('../api/src/redis/client.js')).redisClient;
 
-    API_PORTS.forEach((port, i) => start(`api${i + 1}`, 'api/src/index.ts', { PORT: String(port) }));
+    // Large enough for the fan-out check; the default of 1 MB would drop the oldest entries.
+    await mongoose.connection.db!.createCollection('system.profile', { capped: true, size: 128 * 1024 * 1024 });
+    API_PORTS.forEach((port, i) => start(`api${i + 1}`, 'api/src/index.ts', {
+      PORT: String(port), MONGO_URI: `${MONGO_URI}?appName=api${i + 1}`,
+    }));
     await Promise.all(API_PORTS.map((port) => until(`the API on port ${port}`, () =>
       fetch(`http://127.0.0.1:${port}/health`).then((res) => res.ok, () => false), 20_000)));
-    const fakeJudged = [races, scoring, flush, lostLock, sockets, edits];
+    const fakeJudged = [races, scoring, flush, lostLock, pageCache, fanout, sockets, edits];
     if (fakeJudged.some((group) => wanted(group.name))) {
       const workers = await startWorkers(true);
       for (const group of fakeJudged) if (wanted(group.name)) await group();

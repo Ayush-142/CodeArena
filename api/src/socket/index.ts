@@ -8,6 +8,7 @@ import { env } from '../config/env.js';
 import { AUTH_COOKIE_NAME, verifyAuthToken } from '../middleware/auth.js';
 import { incrementActiveSocketConnections, decrementActiveSocketConnections } from '../metrics.js';
 import { logger } from '../logger.js';
+import { createUpdateThrottle } from './updateThrottle.js';
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
@@ -26,6 +27,8 @@ const VERDICTS_CHANNEL = 'ch:verdicts';
 const LEADERBOARD_CHANNEL = 'ch:leaderboard';
 const HINTS_CHANNEL = 'ch:hints';
 const RUN_CHANNEL = 'ch:run';
+
+const LEADERBOARD_UPDATE_INTERVAL_MS = 1_000; // per contest and API instance
 
 // Single entry point. Zero imports from routes/* — this module must stay movable to its own
 // process/workspace later by changing only the bootstrap that calls initSocket(httpServer).
@@ -142,6 +145,12 @@ export async function initSocket(
 
   // Same client, second subscription — node-redis v4 supports multiple channel
   // subscriptions per subscriber-mode client, so no 4th dedicated client is needed.
+  // Every score change is published, and each update makes every viewer refetch the leaderboard.
+  const leaderboardUpdates = createUpdateThrottle(LEADERBOARD_UPDATE_INTERVAL_MS, (contestId, finalized) => {
+    const payload: LeaderboardClientEvent = { contestId, finalized: finalized || undefined };
+    io.local.to(`contest:${contestId}`).emit('leaderboard:update', payload);
+    logger.info({ contestId, finalized }, '[socket] emitted leaderboard:update');
+  });
   await verdictSubscriber.subscribe(LEADERBOARD_CHANNEL, (message) => {
     let parsed: LeaderboardPubSubMessage;
     try {
@@ -155,8 +164,7 @@ export async function initSocket(
       return;
     }
     const room = `contest:${parsed.contestId}`;
-    const payload: LeaderboardClientEvent = { contestId: parsed.contestId, finalized: parsed.finalized };
-    io.local.to(room).emit('leaderboard:update', payload);
+    leaderboardUpdates(parsed.contestId, Boolean(parsed.finalized));
     if (parsed.finalized) {
       // Only contest:announcement producer in this phase — no admin-authored
       // announcement endpoint exists (not in ARCHITECTURE.md's API surface).
@@ -165,7 +173,6 @@ export async function initSocket(
         message: 'Contest finalized — final standings are posted.',
       });
     }
-    logger.info({ contestId: parsed.contestId, room }, '[socket] emitted leaderboard:update');
   });
 
   // Same client, third subscription — hints are private, so this always emits to a
