@@ -142,12 +142,14 @@ adminContestsRouter.put(
     }
 
     if (startAt !== undefined) {
-      if (contestHasStarted) {
-        throw new AppError(409, 'CONTEST_ALREADY_STARTED', 'startAt is only editable before the contest starts');
-      }
       const startDate = new Date(startAt as string);
       if (typeof startAt !== 'string' || Number.isNaN(startDate.getTime())) {
         throw new AppError(400, 'VALIDATION_ERROR', 'startAt must be a parseable date');
+      }
+      // The saved value is accepted again: if the invalidation below failed after an edit that
+      // started the contest, repeating that request must get it done.
+      if (contestHasStarted && startDate.getTime() !== contest.startAt.getTime()) {
+        throw new AppError(409, 'CONTEST_ALREADY_STARTED', 'startAt is only editable before the contest starts');
       }
       contest.startAt = startDate;
     }

@@ -2,8 +2,8 @@
 // events. Uses real MongoDB and Redis containers (the isolated stack of scripts/bench), and runs two
 // real API and two real worker processes from source. Not part of CI, which has no infrastructure.
 //
-//   npm run verify:scaling                         everything, about a minute
-//   npm run verify:scaling -- --only=scoring       or: races, flush, sockets, realJudge
+//   npm run verify:scaling                         everything, about two minutes
+//   npm run verify:scaling -- --only=scoring       or: races, flush, lostLock, sockets, edits, realJudge
 //   npm run verify:scaling -- --code=<folder>      run the api and worker of another checkout
 //
 // Judging is replaced (scripts/bench/fake-judge-loader.mjs) in all groups but realJudge, which needs
@@ -384,6 +384,113 @@ async function sockets(): Promise<void> {
   }
 }
 
+/** A score update whose lock expires after it has read MongoDB and before it writes. */
+async function lostLock(): Promise<void> {
+  const contests = [await createContest(2), await createContest(2)];
+  const [overtaken, alone] = contests;
+  const [userId] = await createUsers(1);
+  const board = (contest: TestContest) => redis.zScore(`lb:${contest.id}`, userId);
+  const expiredUpdates = () =>
+    ['worker1', 'worker2'].flatMap((name) => readLog(name).split('\n')) // one JSON log entry per line
+      .filter((line) => line.includes('leaderboard lock expired during a score update')).length;
+  const expiredBefore = expiredUpdates();
+  for (const contest of contests) {
+    await standings(contest.id);
+    await redis.set(`test:pause:${contest.id}`, '1');
+    await submit(contest, [{ userId, problem: 0, minute: 10, verdict: 'AC' }]);
+    await until('the score update to pause', () => redis.exists(`test:paused:${contest.id}`));
+  }
+  const held = await Promise.all(contests.map((contest) => redis.exists(`lb:${contest.id}:lock`)));
+  // The real expiry, not a deleted key.
+  await until('both locks to expire', async () =>
+    (await Promise.all(contests.map((contest) => redis.exists(`lb:${contest.id}:lock`)))).every((n) => n === 0));
+
+  // In one contest, a second verdict is scored in the meantime: the paused update is now out of date.
+  await submit(overtaken, [{ userId, problem: 1, minute: 20, verdict: 'AC' }]);
+  const newer = await until('the newer score', () => board(overtaken));
+  for (const contest of contests) await redis.set(`test:resume:${contest.id}`, '1');
+  await allJudged();
+  const [after, missing] = [await board(overtaken), await board(alone)];
+  const expired = expiredUpdates() - expiredBefore;
+  const read = score((await standings(overtaken.id)).rows, userId);
+  check('score update that lost its lock: the newer score stays, and the next read is correct',
+    held.every((n) => n === 1) && expired === 2 && after === newer && read === '2 solved, 30 penalty', { expired, newer, after, read });
+  const readAlone = score((await standings(alone.id)).rows, userId);
+  check('the same with no newer score: nothing is written, and the next read has the verdict',
+    missing === null && readAlone === '1 solved, 10 penalty', { written: missing, read: readAlone });
+}
+
+/** An admin changes the contest's times while its board has scores, also with Redis down. */
+async function edits(): Promise<void> {
+  const jwt = createRequire(join(ROOT, 'api/package.json'))('jsonwebtoken') as { sign(payload: object, secret: string): string };
+  const [early, late] = await createUsers(2);
+  const cookie = `token=${jwt.sign({ userId: early, handle: 'h', isAdmin: true }, JWT_SECRET)}`;
+  /** Edits through one API; the boards are read from the other. Times are minutes from startAt. */
+  const edit = async (contest: TestContest, times: { startAt?: number; endAt?: number }) => {
+    const body = Object.fromEntries(
+      Object.entries(times).map(([key, minute]) => [key, new Date(contest.startAt + minute * MINUTE).toISOString()]));
+    const res = await fetch(`http://127.0.0.1:${API_PORTS[1]}/api/admin/contests/${contest.id}`, {
+      method: 'PUT', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    return res.status;
+  };
+  const show = async (contest: TestContest) => {
+    const { rows, isFinalized } = await standings(contest.id);
+    return `${score(rows, early)}; ${score(rows, late)}${isFinalized ? '; final' : ''}`;
+  };
+  const isReady = async (contest: TestContest) => (await redis.exists(`lb:${contest.id}:ready`)) === 1;
+
+  // The contest is at minute 120 of 180. The second submission is dated ahead, so that moving the end
+  // decides whether it counts while the contest is still running.
+  const both = '1 solved, 10 penalty; 1 solved, 150 penalty';
+  const onlyEarly = '1 solved, 10 penalty; not on the board';
+  const byEnd = await createContest(1);
+  await standings(byEnd.id);
+  await submit(byEnd, [
+    { userId: early, problem: 0, minute: 10, verdict: 'AC' },
+    { userId: late, problem: 0, minute: 150, verdict: 'AC' },
+  ]);
+  await allJudged();
+  const end = [await show(byEnd), await edit(byEnd, { endAt: 140 }), await show(byEnd), await edit(byEnd, { endAt: 170 }), await show(byEnd)];
+  check('end time moved earlier, then later: the next read shows the correct board',
+    isDeepStrictEqual(end, [both, 200, onlyEarly, 200, both]), end);
+
+  // The API accepts a new start only before the contest starts, and until then nobody can submit. So
+  // the contest is put back to "upcoming" directly in MongoDB, with its board left as it is.
+  const byStart = await createContest(1);
+  await standings(byStart.id);
+  await submit(byStart, [{ userId: early, problem: 0, minute: 10, verdict: 'AC' }]);
+  await allJudged();
+  const postpone = () => Contest.updateOne({ _id: byStart.id }, { $set: { startAt: new Date(Date.now() + 10 * MINUTE) } });
+  const begin = [await edit(byStart, { startAt: -10 }), await show(byStart)];
+  await postpone();
+  begin.push(await edit(byStart, { startAt: -10 }), await show(byStart));
+  const penalty = (minutes: number) => `1 solved, ${minutes} penalty; not on the board`;
+  check('start time: refused once started; otherwise the next read shows the correct board',
+    isDeepStrictEqual(begin, [409, penalty(10), 200, penalty(20)]), begin);
+
+  await postpone();
+  const { logger } = await import('../api/src/logger.js');
+  logger.level = 'silent'; // this script's own client reports every failed reconnect
+  const readyBefore = [await isReady(byEnd), await isReady(byStart)];
+  // Saves its data first, so that the old boards come back with it, as they do after a network
+  // outage. Coming back empty would hide a missing invalidation.
+  await compose('exec', '-T', 'redis', 'redis-cli', 'SHUTDOWN', 'SAVE').catch(() => {}); // it closes the connection
+  await until('Redis to be down', async () => !redis.isReady && !(await compose('ps', '-q', '--status', 'running', 'redis')).trim());
+  const whileDown = [await edit(byEnd, { endAt: 140 }), await edit(byStart, { startAt: -20 })];
+  await compose('up', '-d', '--wait', 'redis');
+  await until('everything to reconnect', async () => redis.isReady && (await show(byEnd).catch(() => '')));
+  logger.level = 'error';
+  const stale = [await show(byEnd), await show(byStart)];
+  const resent = [await edit(byEnd, { endAt: 140 }), await edit(byStart, { startAt: -20 })];
+  const correct = [await show(byEnd), await show(byStart)];
+  check('edit fails while Redis is down, and the old board survives the outage (so the next check means something)',
+    readyBefore.every(Boolean) && isDeepStrictEqual(whileDown, [500, 500]) && isDeepStrictEqual(stale, [both, penalty(20)]), { whileDown, stale });
+  check('the same edits sent again after Redis returns: both boards are correct',
+    isDeepStrictEqual(resent, [200, 200]) && isDeepStrictEqual(correct, [onlyEarly, penalty(30)]), { resent, correct });
+}
+
 /** The race again with real compiling and running, on fewer rounds. */
 async function realJudge(): Promise<void> {
   const contest = await createContest(1);
@@ -405,7 +512,7 @@ async function realJudge(): Promise<void> {
 
 async function main(): Promise<void> {
   const only = arg('only')?.split(',');
-  const groups = { races, scoring, flush, sockets, realJudge };
+  const groups = { races, scoring, flush, lostLock, sockets, edits, realJudge };
   const unknown = only?.filter((name) => !(name in groups));
   if (unknown?.length) throw new Error(`--only takes ${Object.keys(groups).join(', ')}`);
   const wanted = (name: string) => !only || only.includes(name);
@@ -427,9 +534,10 @@ async function main(): Promise<void> {
     API_PORTS.forEach((port, i) => start(`api${i + 1}`, 'api/src/index.ts', { PORT: String(port) }));
     await Promise.all(API_PORTS.map((port) => until(`the API on port ${port}`, () =>
       fetch(`http://127.0.0.1:${port}/health`).then((res) => res.ok, () => false), 20_000)));
-    if (['races', 'scoring', 'flush', 'sockets'].some(wanted)) {
+    const fakeJudged = [races, scoring, flush, lostLock, sockets, edits];
+    if (fakeJudged.some((group) => wanted(group.name))) {
       const workers = await startWorkers(true);
-      for (const group of [races, scoring, flush, sockets]) if (wanted(group.name)) await group();
+      for (const group of fakeJudged) if (wanted(group.name)) await group();
       await stopAll(workers);
     }
     if (wanted('realJudge')) {
