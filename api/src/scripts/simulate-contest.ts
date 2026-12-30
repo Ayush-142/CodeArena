@@ -22,8 +22,7 @@
 // --load/--ramp talk to BASE_URL purely over HTTP + Socket.io (no Mongo connection — designed to
 // run from an operator's own machine against a deployed VM, not just via `docker compose exec`
 // on the VM itself). Each resolves --contest=<slug> through the public contest API, discovers
-// that contest's problems (and their real Mongo ids, needed to find scripts/solutions/<problemId>/)
-// from GET /api/contests/:id once the contest is running, loads bot sessions from
+// that contest's problems (whose slugs select scripts/solutions/<slug>.<kind>.cpp) from GET /api/contests/:id once the contest is running, loads bot sessions from
 // scripts/bot-tokens.json (written by scripts/seed-bots.ts), and pulls queue depth by talking to
 // BullMQ directly over REDIS_TUNNEL_URL — GET /metrics is deliberately unreachable through the
 // public domain in production (see DEPLOY.md), so neither mode ever depends on it.
@@ -232,33 +231,23 @@ async function createBots(prefix: string, password: string, count: number): Prom
 type SolutionKind = 'ac' | 'wa' | 'tle';
 type SolutionSet = Partial<Record<SolutionKind, string>>;
 
-function loadSolutions(slugs: string[]): Record<string, SolutionSet> {
+// Known solutions, from scripts/solutions/<slug>.<kind>.cpp. Every problem must have at least
+// the kinds in `required`: a missing one would silently change what a run submits.
+function loadSolutions(slugs: string[], required: SolutionKind[]): Record<string, SolutionSet> {
   const out: Record<string, SolutionSet> = {};
+  const missing: string[] = [];
   for (const slug of slugs) {
     const set: SolutionSet = {};
     for (const kind of ['ac', 'wa', 'tle'] as const) {
-      const path = join(SOLUTIONS_DIR, `${slug}.${kind}.cpp`);
+      const file = `${slug}.${kind}.cpp`;
+      const path = join(SOLUTIONS_DIR, file);
       if (existsSync(path)) set[kind] = readFileSync(path, 'utf8');
+      else if (required.includes(kind)) missing.push(file);
     }
-    if (!set.ac) console.log(`  [warn] no AC solution for "${slug}" in scripts/solutions/ — bots will skip it`);
     out[slug] = set;
   }
-  return out;
-}
-
-// Same three kinds, but keyed/discovered by problemId — scripts/solutions/<problemId>/{ac,wa,tle}/
-// solution.cpp — used by --load, which learns problem ids from the live contest itself (see
-// fetchContestProblems) rather than from a hardcoded slug list.
-function loadSolutionsByProblemId(problems: { _id: string; slug: string }[]): Record<string, SolutionSet> {
-  const out: Record<string, SolutionSet> = {};
-  for (const problem of problems) {
-    const set: SolutionSet = {};
-    for (const kind of ['ac', 'wa', 'tle'] as const) {
-      const path = join(SOLUTIONS_DIR, problem._id, kind, 'solution.cpp');
-      if (existsSync(path)) set[kind] = readFileSync(path, 'utf8');
-    }
-    if (!set.ac) console.log(`  [warn] no AC solution for "${problem.slug}" (${problem._id}) in scripts/solutions/ — bots will skip it`);
-    out[problem.slug] = set;
+  if (missing.length > 0) {
+    throw new Error(`missing from ${SOLUTIONS_DIR}: ${missing.join(', ')} — add them, or use a contest whose problems have solutions`);
   }
   return out;
 }
@@ -451,7 +440,7 @@ interface ContestProblem {
 
 // Only readable once the contest is in its 'running' phase (contestsRouter's GET /:id gates
 // problem details on phase + registration — see api/src/routes/contests.ts) — contest problems
-// stay isPublished:false until finalization, so this is the only way to learn their real ids.
+// stay isPublished:false until finalization, so this is the only way to learn which problems it has.
 async function fetchContestProblems(session: LoadSession, contestId: string): Promise<ContestProblem[]> {
   const res = await apiRequest('GET', `/api/contests/${contestId}`, { cookie: session.cookie });
   if (res.status !== 200) {
@@ -628,7 +617,8 @@ async function prepareLoadRun(requiredMinutes: number, botPool: BotPool): Promis
 
   const problems = await fetchContestProblems(sessions[0], contestId);
   console.log(`contest problems: ${problems.map((p) => `${p.slug} (${p._id})`).join(', ')}`);
-  const solutions = loadSolutionsByProblemId(problems);
+  // All three kinds, or the ~70/20/10 submission mix would be skewed.
+  const solutions = loadSolutions(problems.map((p) => p.slug), ['ac', 'wa', 'tle']);
 
   const sockets = sessions.map(connectBotSocket);
   await Promise.all(
@@ -658,11 +648,7 @@ async function runWarmup(
   let lastSubmitAt = 0;
   for (let i = 0; i < LOAD_WARMUP_COUNT; i++) {
     const problem = problems[i % problems.length];
-    const code = solutions[problem.slug]?.ac;
-    if (!code) {
-      console.log(`  [warn] no AC solution for warm-up problem "${problem.slug}" — skipping`);
-      continue;
-    }
+    const code = solutions[problem.slug].ac!; // loadSolutions guarantees it
     // Same rl:sub floor as the load generator itself — this bot is about to be reused as the
     // load window's first bot, so under-pacing here just relocates the 429 to the window's own
     // opening submissions instead of eliminating it.
@@ -807,8 +793,7 @@ async function runLoadWindow(opts: {
   async function fireOne(session: LoadSession): Promise<void> {
     const problem = problems[Math.floor(Math.random() * problems.length)];
     const kind = pickWeightedKind();
-    const code = solutions[problem.slug]?.[kind];
-    if (!code) return;
+    const code = solutions[problem.slug][kind]!; // loadSolutions guarantees it
 
     const pending = pendingByBot.get(session.handle)!;
     const marker = `${Date.now()}-${Math.random()}`;
@@ -1167,7 +1152,7 @@ async function main(): Promise<void> {
   await mongoose.disconnect();
 
   console.log(`target contest: "${CONTEST_SLUG}" (${problems.length} problems: ${problems.map((p) => p.slug).join(', ')})`);
-  const solutions = loadSolutions(problems.map((p) => p.slug));
+  const solutions = loadSolutions(problems.map((p) => p.slug), ['ac']);
 
   console.log(`creating/logging in ${BOT_COUNT} bot accounts...`);
   const sessions = await createBots(BOT_HANDLE_PREFIX, BOT_PASSWORD, BOT_COUNT);
