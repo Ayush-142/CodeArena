@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { BoundedOutput, readAtMost, truncateUtf8 } from './boundedOutput.js';
-import { positiveIntEnv } from './env.js';
+import { readLimits } from './env.js';
 import { timeStep } from './timings.js';
 import {
   CPU_STAT_PATH,
@@ -58,13 +58,15 @@ export async function assertDockerSupported(): Promise<void> {
   assertCgroupV2(info.CgroupVersion);
 }
 
+const limits = readLimits();
+
 // Belt-and-braces over the precompiled-header fix in worker/judge/Dockerfile: 20 s of CPU leaves
 // headroom for an unusually large real submission. The wall-clock limit is only a backstop for a
 // compiler that hangs, and long enough that a busy machine doesn't turn good code into CE.
-const COMPILE_CPU_LIMIT_SECONDS = positiveIntEnv('COMPILE_CPU_LIMIT_SECONDS', 20);
-const COMPILE_TIMEOUT_MS = positiveIntEnv('COMPILE_TIMEOUT_MS', 60_000);
+const COMPILE_CPU_LIMIT_SECONDS = limits.compileCpuLimitSeconds;
+const COMPILE_WALL_LIMIT_MS = limits.compileWallLimitMs;
 const COMPILE_MEMORY_MB = 512; // decoupled from the problem's runtime memory limit
-const COMPILE_KEEP_ALIVE_SECONDS = Math.ceil(COMPILE_TIMEOUT_MS / 1000) + 60;
+const COMPILE_KEEP_ALIVE_SECONDS = Math.ceil(COMPILE_WALL_LIMIT_MS / 1000) + 60;
 // Printed just before g++ starts, so a slow Docker isn't mistaken for a slow compile.
 const COMPILE_START = 'compile-start\n';
 // What g++ prints when RLIMIT_CPU ends one of its subprocesses with SIGXCPU.
@@ -73,8 +75,8 @@ const CPU_LIMIT_PATTERN = /CPU time limit exceeded signal terminated program/;
 // The time limit applies to CPU time. This wall-clock backstop ends programs that sleep, hang or
 // split their work over several processes. A higher one tolerates a busier machine, but lets such a
 // program occupy the worker for longer.
-const WALL_LIMIT_FACTOR = positiveIntEnv('WALL_LIMIT_FACTOR', 3);
-const WALL_LIMIT_EXTRA_MS = positiveIntEnv('WALL_LIMIT_EXTRA_MS', 2_000);
+const WALL_LIMIT_FACTOR = limits.wallLimitFactor;
+const WALL_LIMIT_EXTRA_MS = limits.wallLimitExtraMs;
 export const wallLimitMs = (timeLimitMs: number) => timeLimitMs * WALL_LIMIT_FACTOR + WALL_LIMIT_EXTRA_MS;
 // How long Docker may take to launch a command, or to report its exit once it is done. For a test
 // run, that is counted from its wall-clock limit, which the wrapper enforces itself.
@@ -82,11 +84,11 @@ export const wallLimitMs = (timeLimitMs: number) => timeLimitMs * WALL_LIMIT_FAC
 const DOCKER_STALL_TIMEOUT_MS = 15_000;
 // A submission printing more than this gets RE. Must stay above the largest expected output of
 // any problem (16 bytes at the time of writing), or correct solutions to it can't pass.
-const MAX_STDOUT_BYTES = positiveIntEnv('MAX_STDOUT_BYTES', 1024 * 1024);
+const MAX_STDOUT_BYTES = limits.maxStdoutBytes;
 const MAX_COMPILE_ERROR_BYTES = 8 * 1024;
 // A compiled program larger than this gets CE. The worker holds the binary in memory for the
 // whole submission, and a one-line global array is enough to make it hundreds of MB.
-const MAX_BINARY_BYTES = positiveIntEnv('MAX_BINARY_BYTES', 64 * 1024 * 1024);
+const MAX_BINARY_BYTES = limits.maxBinaryBytes;
 const BINARY_TOO_LARGE = `compiled program is too large (limit: ${+(MAX_BINARY_BYTES / 1024 / 1024).toFixed(2)} MB)`;
 // RLIMIT_FSIZE for the compile, in the 512-byte blocks dash's `ulimit -f` takes. Applies to every
 // file g++ writes, so an oversized program is stopped at the assembler or linker, before it can
@@ -291,7 +293,7 @@ export async function compileCode(code: string): Promise<CompileResult> {
           onStderr: (stderr) => {
             if (started || !stderr.startsWith(COMPILE_START)) return undefined;
             started = true;
-            return COMPILE_TIMEOUT_MS;
+            return COMPILE_WALL_LIMIT_MS;
           },
           maxStdoutBytes: MAX_COMPILE_ERROR_BYTES,
           maxStderrBytes: COMPILE_START.length + MAX_COMPILE_ERROR_BYTES,
@@ -308,7 +310,7 @@ export async function compileCode(code: string): Promise<CompileResult> {
     if (compile.kind !== 'exited') {
       // Explicit duration so this reads distinctly from a real compiler error — a bare
       // "compilation timed out" looks like it could be another flavor of CE at a glance.
-      return { ok: false, compileError: `compilation timed out after ${COMPILE_TIMEOUT_MS / 1000}s` };
+      return { ok: false, compileError: `compilation timed out after ${COMPILE_WALL_LIMIT_MS / 1000}s` };
     }
     if (compile.exitCode !== 0) {
       if (FILE_LIMIT_PATTERN.test(compile.stderr)) return { ok: false, compileError: BINARY_TOO_LARGE };

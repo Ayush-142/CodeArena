@@ -1,4 +1,5 @@
 import 'dotenv/config'; // MUST be first: loads .env before redis.ts reads process.env.REDIS_URL
+import './startupCheck.js'; // second: exits on a bad setting, before redis.ts connects
 import mongoose from 'mongoose';
 import { Worker } from 'bullmq';
 import { Problem } from './models/Problem.js';
@@ -8,7 +9,7 @@ import { assertDockerSupported } from './sandbox.js';
 import { writeRunRecord } from './runStore.js';
 import { recordRun, startWorkerHeartbeat } from './metrics.js';
 import { logger } from './logger.js';
-import { positiveIntEnv } from './env.js';
+import { readLimits } from './env.js';
 import { gracefulShutdown } from './shutdown.js';
 import { processSubmissionJob, requeueAfterFinalFailure, type SubmissionJobData } from './submissionJob.js';
 
@@ -24,7 +25,7 @@ interface RunJobData {
 
 // How many submissions this process judges at once. The `runs` queue always adds one more. Each
 // concurrent job can hold a 512 MB compile container — see worker/.env.example before raising.
-const JUDGE_CONCURRENCY = positiveIntEnv('JUDGE_CONCURRENCY', 1);
+const JUDGE_CONCURRENCY = readLimits().judgeConcurrency;
 
 // Async work started by job event handlers, which BullMQ doesn't wait for. Tracked so shutdown
 // can let it finish before closing the connections it uses.

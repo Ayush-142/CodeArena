@@ -360,10 +360,23 @@ If you run more than one worker, stop all the old ones before starting any that 
 recalculated contest scores (`worker/src/leaderboard.ts`). Older workers add to a score with `ZINCRBY`,
 which corrupts a live board that newer ones also write to. MongoDB isn't affected.
 
+If `worker/.env.production` sets `COMPILE_TIMEOUT_MS`, remove it before redeploying: the worker exits at
+startup while it is set. `COMPILE_CPU_LIMIT_SECONDS` (default 20) and `COMPILE_WALL_LIMIT_MS` (default
+60000) replace it, and the defaults are usually right.
+
 **More than one API instance:** the load balancer in front of them needs sticky sessions for
 `/socket.io/*`, because Socket.io starts with HTTP long-polling. In the `Caddyfile` that means listing
-the instances in that route's `reverse_proxy` with `lb_policy cookie`. See the README's "Scaling &
-performance".
+the instances in that route's `reverse_proxy` with `lb_policy cookie`. **This Caddy configuration is
+untested:** this repo has only been deployed with one API instance. `npm run verify:scaling` shows that
+sticky sessions are needed, not that this provides them, so test it before relying on it. See the README's
+"Scaling & performance".
+
+**Verdicts that arrive late:** a contest is finalized the first time its leaderboard is opened after it
+ends. For 10 minutes after the end, finalization waits for submissions that are still being judged. After
+that it goes ahead without them, so a verdict that arrives more than 10 minutes after the contest ends can
+be missing from the final standings. The submission itself still gets its verdict, but the final standings
+aren't recalculated. If judging is far behind when a contest ends, or the worker is down, get the queue
+empty within those 10 minutes.
 
 **Full stop** (keeps volumes — Mongo/Silo/Caddy cert data survive):
 ```bash
@@ -379,6 +392,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.production down
 | Caddy shows a self-signed/invalid cert warning | ACME challenge failed — usually port 80 blocked (recheck the NSG rule from A2) or DNS hasn't propagated yet (recheck B4's `dig`). `docker compose logs caddy` shows the actual ACME error. |
 | `api`/`worker` stuck restarting | `docker compose logs api` (or `worker`) — almost always a wrong value in `api/.env.production`/`worker/.env.production` (check `MONGO_URI`'s username/password match the root file exactly — env_file values are literal, not `${VAR}`-substituted). |
 | `worker` keeps restarting with `worker not started: ...` | It checks Docker at startup. `cannot reach Docker`: see the next row. `needs Docker on a cgroup v2 host`: the judge measures CPU time from cgroup v2 files; `docker info` must show `Cgroup Version: 2` (the default on Ubuntu 21.10+, Debian 11+ and Fedora 31+). |
+| `worker not started: COMPILE_TIMEOUT_MS is no longer supported` or `... must be ...` | A setting in `worker/.env.production` is outdated or invalid; the message names it. Fix or remove it, then `up -d worker` again. |
 | `worker` can't spawn judge containers | Confirm `/var/run/docker.sock` is actually mounted (`docker compose config` should show it under `worker.volumes`) and that Docker itself is running on the host (`sudo systemctl status docker`). |
 | Registration/login "rate limited" during testing | `rl:auth:{ip}` is 10 attempts/15min/IP (`api/src/config/rateLimits.ts`) — shared between register and login from the same source IP; wait out the window or use a different account for the next test. |
 | `git pull` conflicts with local `.env.production` files | It shouldn't — they're gitignored and were never tracked. If you see a conflict, something else was edited in a tracked file; resolve normally, the env files are untouched either way. |

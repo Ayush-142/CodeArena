@@ -283,7 +283,7 @@ npm run verify:sandbox --workspace worker
 ```
 
 After changing contest scoring, the queue or sockets, check them with two workers and two API
-instances (manual, not part of CI; takes about a minute). It starts its own MongoDB and Redis on ports
+instances (manual, not part of CI; takes about two minutes). It starts its own MongoDB and Redis on ports
 13001 to 13004 and 13011, needs the judge image, and removes everything afterwards:
 
 ```bash
@@ -303,6 +303,9 @@ The worker needs Docker on a cgroup v2 host and refuses to start without it (`do
 
 A busy loop is stopped 0.25 to 1.25 s of CPU time after its limit, because the kernel limit that stops
 it counts whole seconds. Programs that sleep, hang or use several processes run until the backstop.
+
+The `g++` limits are set by `COMPILE_CPU_LIMIT_SECONDS` and `COMPILE_WALL_LIMIT_MS`. They replace
+`COMPILE_TIMEOUT_MS`; the worker exits at startup if that is still set, or if any limit is invalid.
 
 **The backstop is a trade-off.** A program with a 1 s limit can occupy the worker for 5 s by sleeping.
 Raising `WALL_LIMIT_FACTOR` or `WALL_LIMIT_EXTRA_MS` makes that longer. Lowering them makes a false TLE

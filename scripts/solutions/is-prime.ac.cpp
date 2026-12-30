@@ -2,7 +2,7 @@
 // (Phase 7 seed data verification, all 6 hidden tests passed).
 // Deliberately back on <bits/stdc++.h> (real contestants almost universally write this, not a
 // targeted include) — this is the actual fix's regression test. It CE'd twice under the old
-// 10s COMPILE_TIMEOUT_MS/from-source compile; worker/judge/Dockerfile now precompiles this
+// 10s compile limit/from-source compile; worker/judge/Dockerfile now precompiles this
 // header so the real per-submission compile is well under 1s. See that Dockerfile's comment.
 #include <bits/stdc++.h>
 int main() {

@@ -485,6 +485,39 @@ async function unreadableCpu(): Promise<void> {
   check('unreadable CPU usage fails the job, gives no verdict', /cannot read the CPU usage/.test(outcome), outcome);
 }
 
+/** The limits' environment variables with non-default values. A fresh copy of the module reads them. */
+async function customLimits(): Promise<void> {
+  const load = async (name: string, env: Record<string, string>) => {
+    Object.assign(process.env, env);
+    try {
+      return (await import(`../sandbox.js?${name}`)) as typeof import('../sandbox.js');
+    } finally {
+      for (const key of Object.keys(env)) delete process.env[key];
+    }
+  };
+  const compile = async (name: string, env: Record<string, string>, expected: string) => {
+    const sandbox = await load(name, env);
+    const start = Date.now();
+    const result = await sandbox.compileCode(SLOW_TO_COMPILE);
+    const error = result.ok ? 'compiled' : result.compileError.slice(0, 200);
+    check(`${Object.entries(env).join().replaceAll(',', '=')} is applied`, error === expected, { error, wallMs: Date.now() - start });
+  };
+  await compile('cpu', { COMPILE_CPU_LIMIT_SECONDS: '2' }, 'compilation used more than 2s of CPU time');
+  await compile('wall', { COMPILE_WALL_LIMIT_MS: '3000' }, 'compilation timed out after 3s');
+
+  const { RunSandbox: Custom, wallLimitMs } = await load('run', { WALL_LIMIT_FACTOR: '2', WALL_LIMIT_EXTRA_MS: '500' });
+  const sandbox = new Custom(await build('#include <unistd.h>\nint main() { for (;;) pause(); }'), LIMITS, 1);
+  try {
+    const start = Date.now();
+    const result = await sandbox.run('');
+    const wallMs = Date.now() - start;
+    const ok = wallLimitMs(1000) === 2500 && result.kind === 'timeout' && wallMs >= 2500 && wallMs < 4500; // default: 5000
+    check('WALL_LIMIT_FACTOR=2, WALL_LIMIT_EXTRA_MS=500: sleeping program ends after 2.5 s', ok, { ...result, wallMs });
+  } finally {
+    await sandbox.close();
+  }
+}
+
 const preexisting = new Set(await judgeContainers());
 const started = Date.now();
 
@@ -496,6 +529,7 @@ const groups: Record<string, () => Promise<unknown>> = {
   busyMachine,
   busyCompile,
   endlessCompile,
+  customLimits,
   firstAttempt,
   unreadableCpu,
   containerCount,

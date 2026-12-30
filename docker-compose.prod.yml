@@ -133,8 +133,8 @@ services:
     restart: unless-stopped
     mem_limit: 512m
     # On SIGTERM the worker finishes its active jobs before exiting (worker/src/index.ts). Close
-    # to the worst case today is a 60s compile plus 6 tests that each run for their 8s wall-clock
-    # limit, about 110s. An idle worker still stops immediately.
+    # to the worst case today is a 60s compile (COMPILE_WALL_LIMIT_MS) plus 6 tests that each run
+    # for their 8s wall-clock limit, about 110s. An idle worker still stops immediately.
     stop_grace_period: 2m
     networks: [codearena]
     env_file:
