@@ -1,0 +1,90 @@
+# Isolated stack for scripts/local-benchmark.ts, which supplies every BENCH_* variable. Not meant
+# to be started by hand. Memory limits match docker-compose.prod.yml. Ports are published on the
+# loopback interface only, and data volumes belong to this project alone.
+name: codearena-bench
+
+services:
+  mongo:
+    image: mongo:7
+    mem_limit: 512m
+    # No published port: nothing on the host needs it.
+    volumes:
+      - mongo-data:/data/db
+      - mongo-config:/data/configdb
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.adminCommand('ping')"]
+      interval: 3s
+      timeout: 10s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    mem_limit: 128m
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    ports: ['127.0.0.1:${BENCH_REDIS_PORT}:6379']
+    tmpfs: ['/data']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 3s
+      timeout: 10s
+      retries: 20
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-08T15-41-24Z
+    mem_limit: 512m
+    command: server /data
+    volumes: ['minio-data:/data']
+    environment: { MINIO_ROOT_USER: minioadmin, MINIO_ROOT_PASSWORD: minioadmin }
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:9000/minio/health/live']
+      interval: 3s
+      timeout: 10s
+      retries: 20
+
+  api:
+    image: codearena-bench-api
+    mem_limit: 384m
+    ports: ['127.0.0.1:${BENCH_API_PORT}:3001']
+    environment:
+      MONGO_URI: mongodb://mongo:27017/codearena
+      REDIS_URL: redis://redis:6379
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: codearena
+      JWT_SECRET: ${BENCH_JWT_SECRET}
+      COOKIE_SECURE: 'false'
+      GEMINI_API_KEY: unused-by-the-benchmark
+      INTEGRITY_ANALYSIS_ENABLED: 'false'
+    depends_on:
+      mongo: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3001/health']
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # Recreated for every run with that run's image and concurrency.
+  worker:
+    image: ${BENCH_WORKER_IMAGE}
+    mem_limit: 512m
+    stop_grace_period: 5s # only ever stopped once its queue is empty
+    environment:
+      MONGO_URI: mongodb://mongo:27017/codearena
+      REDIS_URL: redis://redis:6379
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: codearena
+      JUDGE_CONCURRENCY: ${BENCH_JUDGE_CONCURRENCY}
+      NODE_OPTIONS: --import=/app/worker/label-judge-containers.mjs
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./label-judge-containers.mjs:/app/worker/label-judge-containers.mjs:ro
+
+volumes:
+  mongo-data:
+  mongo-config:
+  minio-data:

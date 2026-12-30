@@ -13,7 +13,9 @@
 // SIMULATOR_MAX_CONCURRENT (default 3), LOAD_MAX_INFLIGHT_PER_BOT (default 3),
 // LOAD_DURATION_MINUTES (default 5), LOAD_WARMUP_COUNT (default 3),
 // BOT_TOKENS_PATH (default scripts/bot-tokens.json), REDIS_TUNNEL_URL (default redis://127.0.0.1:6379), RAMP_STAGE_SECONDS (default 50),
-// RAMP_DRAIN_DEADLINE_MS (default 300000).
+// RAMP_DRAIN_DEADLINE_MS (default 300000), LOAD_SEED (integer; makes each bot's sequence of
+// problems and solution kinds repeatable, so runs can be compared), LOAD_RESULT_PATH (also write
+// --load's result, with every submission's outcome, to this file as JSON).
 //
 // --load/--ramp are acceptance-test tools, not demo features: they deliberately saturate the
 // judge queue to measure throughput/latency/drain-time under sustained load. Never run either
@@ -349,9 +351,23 @@ async function cleanup(): Promise<void> {
   await mongoose.disconnect();
 }
 
-function pickWeightedKind(): SolutionKind {
+// One generator per bot, so that what a bot submits doesn't depend on how fast others progress.
+// mulberry32: tiny, and good enough for picking test data.
+function makeRandom(botIndex: number): () => number {
+  if (!process.env.LOAD_SEED) return Math.random;
+  let state = (Number(process.env.LOAD_SEED) * 1000 + botIndex) >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
+
+function pickWeightedKind(random: () => number): SolutionKind {
   // ~70% AC / 20% WA / 10% TLE — a plausible real-contest submission mix, not uniform random.
-  const r = Math.random();
+  const r = random();
   if (r < 0.7) return 'ac';
   if (r < 0.9) return 'wa';
   return 'tle';
@@ -549,9 +565,9 @@ function openQueueDepthProbe(): Queue {
   return new Queue('submissions', { connection: { url: REDIS_TUNNEL_URL }, prefix: 'queue' });
 }
 
-async function currentQueueDepth(probe: Queue): Promise<number> {
+async function currentQueueDepth(probe: Queue): Promise<{ total: number; waiting: number }> {
   const counts = await probe.getJobCounts('waiting', 'active');
-  return (counts.waiting ?? 0) + (counts.active ?? 0);
+  return { total: (counts.waiting ?? 0) + (counts.active ?? 0), waiting: counts.waiting ?? 0 };
 }
 
 // rl:sub allows 1 submission / 10s / user (api/src/config/rateLimits.ts) — a hard server-enforced
@@ -681,7 +697,15 @@ interface SubmitSample {
   latencyMs: number;
 }
 
-interface LoadWindowResult {
+/** One submission of a load window. verdict is null if it was refused or never judged. */
+export interface SubmissionOutcome {
+  slug: string;
+  kind: SolutionKind;
+  verdict: string | null;
+  latencyMs: number | null;
+}
+
+export interface LoadWindowResult {
   label: string;
   botCount: number;
   maxInFlightPerBot: number;
@@ -704,6 +728,12 @@ interface LoadWindowResult {
   verdictsViaPoll: number; // resolved only by the REST poll fallback — a dropped/missed socket event
   drainTimeSeconds: number | null;
   drainedWithinDeadline: boolean;
+  /**
+   * Share of once-a-second samples, after ramp-up, with no job waiting. Near 0 means the worker
+   * was always busy; well above 0 means the bots' submission rate was the limit, not the worker.
+   */
+  starvedShare: number | null;
+  outcomes: SubmissionOutcome[];
 }
 
 // The core load generator, reused by both the fixed 15-bot/3-in-flight official run (--load) and
@@ -736,8 +766,14 @@ async function runLoadWindow(opts: {
   const submitSamples: SubmitSample[] = [];
   const judgeLatenciesMs: number[] = [];
   const firedSubmissionIds: string[] = []; // every real Mongo id this window created — dumped to disk for forensic cross-checks against BullMQ/Mongo
+  const outcomes: SubmissionOutcome[] = [];
   let completedCount = 0;
 
+  const windowStart = Date.now();
+  const stopAt = windowStart + durationMs;
+
+  let steadySamples = 0;
+  let starvedSamples = 0;
   let peakQueueDepth = 0;
   let lastQueueDepth = 0;
   let queueDepthEverRead = false; // distinguishes "genuinely 0" from "never got a successful read" (e.g. tunnel down the whole window)
@@ -746,7 +782,14 @@ async function runLoadWindow(opts: {
     let consecutiveFailures = 0;
     while (keepPollingQueue) {
       try {
-        lastQueueDepth = await currentQueueDepth(queueProbe);
+        const depth = await currentQueueDepth(queueProbe);
+        lastQueueDepth = depth.total;
+        // Skip the ramp-up, before every bot has had time to fill its in-flight slots.
+        const now = Date.now();
+        if (now > windowStart + maxInFlightPerBot * SUBMIT_RATE_FLOOR_MS && now < stopAt) {
+          steadySamples += 1;
+          if (depth.waiting === 0) starvedSamples += 1;
+        }
         queueDepthEverRead = true;
         if (lastQueueDepth > peakQueueDepth) peakQueueDepth = lastQueueDepth;
         consecutiveFailures = 0;
@@ -766,9 +809,6 @@ async function runLoadWindow(opts: {
       await sleep(1000); // poll BullMQ waiting+active every 1s
     }
   })();
-
-  const windowStart = Date.now();
-  const stopAt = windowStart + durationMs;
 
   const pendingByBot = new Map<string, Set<string>>(sessions.map((s) => [s.handle, new Set<string>()]));
   const globalInFlight = () => sessions.reduce((sum, s) => sum + pendingByBot.get(s.handle)!.size, 0);
@@ -790,9 +830,11 @@ async function runLoadWindow(opts: {
   // rather than "await-verdict-before-next". The pending-set add/delete brackets the ENTIRE
   // submit+wait-for-verdict cycle so pendingByBot always reflects true in-flight count, not just
   // "POST sent".
-  async function fireOne(session: LoadSession): Promise<void> {
-    const problem = problems[Math.floor(Math.random() * problems.length)];
-    const kind = pickWeightedKind();
+  async function fireOne(session: LoadSession, random: () => number): Promise<void> {
+    const problem = problems[Math.floor(random() * problems.length)];
+    const kind = pickWeightedKind(random);
+    const outcome: SubmissionOutcome = { slug: problem.slug, kind, verdict: null, latencyMs: null };
+    outcomes.push(outcome);
     const code = solutions[problem.slug][kind]!; // loadSolutions guarantees it
 
     const pending = pendingByBot.get(session.handle)!;
@@ -825,6 +867,8 @@ async function runLoadWindow(opts: {
         if (result) {
           judgeLatenciesMs.push(result.latencyMs);
           completedCount += 1;
+          outcome.verdict = result.verdict;
+          outcome.latencyMs = result.latencyMs;
         } else {
           console.log(
             `  [warn] ${session.handle} · ${problem.slug} · no verdict within the ${(VERDICT_SAFETY_NET_MS / 60_000).toFixed(0)}-minute safety net — something is likely actually broken`,
@@ -843,11 +887,12 @@ async function runLoadWindow(opts: {
   // fireOne() itself, so up to maxInFlightPerBot submissions run concurrently per bot.
   async function botScheduler(session: LoadSession): Promise<void> {
     const pending = pendingByBot.get(session.handle)!;
+    const random = makeRandom(sessions.indexOf(session));
     let lastSubmitAt = 0;
     while (Date.now() < stopAt) {
       if (pending.size < maxInFlightPerBot && Date.now() - lastSubmitAt >= SUBMIT_RATE_FLOOR_MS) {
         lastSubmitAt = Date.now();
-        inFlightPromises.push(fireOne(session));
+        inFlightPromises.push(fireOne(session, random));
         continue; // immediately re-check whether another slot can be filled
       }
       await sleep(200);
@@ -946,6 +991,8 @@ async function runLoadWindow(opts: {
     verdictsViaPoll: verdictsViaPoll - verdictsViaPollBefore,
     drainTimeSeconds,
     drainedWithinDeadline,
+    starvedShare: steadySamples > 0 ? starvedSamples / steadySamples : null,
+    outcomes,
   };
 }
 
@@ -983,6 +1030,7 @@ function printWindowSummary(r: LoadWindowResult): void {
     }`,
   );
   console.log(`Rate-limit (429) hits during window              | ${r.rateLimitHits}`);
+  console.log(`Samples with no job waiting for the worker (%)   | ${r.starvedShare == null ? 'n/a' : (r.starvedShare * 100).toFixed(0)}`);
   console.log(`Verdicts resolved via Socket.io / poll fallback   | ${r.verdictsViaSocket} / ${r.verdictsViaPoll}`);
 }
 
@@ -1032,6 +1080,7 @@ async function runOfficialLoadTest(): Promise<void> {
   for (const s of ctx.sockets) s.disconnect();
 
   printWindowSummary(result);
+  if (process.env.LOAD_RESULT_PATH) writeFileSync(process.env.LOAD_RESULT_PATH, JSON.stringify(result));
 
   // Deliberately no bot cleanup here — these are scripts/seed-bots.ts's persistent accounts,
   // not a throwaway set this script created, so they're left in place for reuse by a future run.
