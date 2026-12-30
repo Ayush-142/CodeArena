@@ -8,7 +8,7 @@ int main() {
   long long n;
   std::cin >> n;
   volatile long long busy = 0;
-  for (long long i = 0; i < 3000000000LL; i++) {
+  for (long long i = 0; i < 30000000000LL; i++) {
     busy += i;
   }
   if (n < 2) {
