@@ -154,34 +154,47 @@ instance, so it needs neither.
 
 ### Before/after: judge worker
 
-Reusing one run container per submission cut the time to judge the same 30 submissions by 46%, and
-by 58% with two judged at once (median of 5 rounds; the order held in every round).
+The same 30 submissions, judged by the worker from before the reusable run container (A) and by the
+current one (B and C). These are the numbers of the latest of two full runs:
 
-| Worker | 30 submissions, median (range) | Verdicts/min | Time per correct submission, median |
-|---|---|---|---|
-| A: before (`27f7461`), one at a time | 99.9 s (99.2 - 105.4) | 18.0 | 3.8 s |
-| B: current, `JUDGE_CONCURRENCY=1` | 54.1 s (53.5 - 54.7) | 33.3 | 1.7 s |
-| C: current, `JUDGE_CONCURRENCY=2` | 42.2 s (41.9 - 43.5) | 42.6 | 2.8 s |
+| Worker | 30 submissions, median (range) | Clean rounds | Verdicts/min | Time per correct submission, median |
+|---|---|---|---|---|
+| A: before (`27f7461`), one at a time | 108.8 s (108.7 - 108.9) | 2 of 5 | 16.5 | 4.2 s |
+| B: current (`da99701`), `JUDGE_CONCURRENCY=1` | 60.8 s (60.5 - 61.6) | 5 of 5 | 29.6 | 1.9 s |
+| C: current (`da99701`), `JUDGE_CONCURRENCY=2` | 47.4 s (47.0 - 49.6) | 5 of 5 | 38.0 | 3.0 s |
 
-- **C trades latency for throughput.** It finishes the batch 22% sooner than B, but each submission
-  takes longer to judge (2.8 s against 1.7 s) because two share the machine's 2 cores. Time per
-  submission excludes waiting in the queue.
-- **Synthetic 50-test problem:** 3 correct submissions took a median of 86.5 s on A and 19.3 s on B,
-  78% less. The problem was generated to show the cost per test and doesn't represent typical
-  submissions. C was not run on it.
-- **One false verdict, from the old worker:** A gave a correct synthetic submission RE on test 39, so
-  that round is left out of the synthetic comparison (4 of 5 rounds remain). B and C gave no wrong
-  verdicts, and no run failed.
+- **The script claimed no improvement for B or C against A in this run**, because the old worker gave a
+  wrong verdict in 3 of the 5 rounds. A round with a wrong verdict isn't used for a comparison, and a claim
+  needs the same result in at least 4 of 5 rounds, so the 2 that were left can't support one. In those two,
+  B took 44% less time than A, and C 56% and 57% less.
+- **The first run had 5 clean rounds**, and there the script did claim both: B took a median of 46% less
+  time than A, and C 58% less, each faster in every round.
+- **Wrong verdicts in both runs together: old worker 6 of 396, current worker 0 of 756.** This counts every
+  submission, including warm-ups and the synthetic problem below. All 6 were correct submissions: 5 got RE
+  and 1 got CE.
+- **C trades latency for throughput.** It finished the batch 22% sooner than B in both runs, but each
+  submission takes longer to judge (3.0 s against 1.9 s) because two share the machine's 2 cores. Time
+  per submission excludes waiting in the queue.
+- **Synthetic 50-test problem:** 3 correct submissions took a median of 83.9 s on A and 17.8 s on B, 79%
+  less (78% in the first run; 4 of 5 rounds were usable in each). The problem was generated to show the
+  cost per test and doesn't represent typical submissions. C was not run on it.
+
+Compare setups within a run, not seconds between the runs: A is the same code in both, yet its median was
+99.9 s in the first and 108.8 s in the second.
 
 Machine: GitHub Codespace, 2 cores of an AMD EPYC 7763, 8 GB RAM, no swap; Docker 29.10.2, Node 22.
 
-Method: `npm run benchmark:small` on 2026-12-30. Each run judges the same 21 AC, 6 WA and 3 TLE
-submissions in the same order, all queued before the worker starts, and is timed from the first job
-start to the last verdict. After one warm-up each, the setups ran 5 rounds in rotated order. All three
-used the same judge image and problems.
+Method: `npm run benchmark:small`, twice on 2026-12-30. Each measurement judges the same 21 AC, 6 WA and
+3 TLE submissions in the same order, all queued before the worker starts, and is timed from the first job
+start to the last verdict. After one warm-up each, the setups ran 5 rounds in rotated order. Within a run,
+all three used the same judge image and problems.
 
-Raw results: [summary](scripts/results/small-benchmark-2026-12-30.md) with every run and step timings,
-and [JSON](scripts/results/small-benchmark-2026-12-30.json).
+Raw results, with every round and step timings:
+
+- Latest run: [summary](scripts/results/small-benchmark-2026-12-30-2.md),
+  [JSON](scripts/results/small-benchmark-2026-12-30-2.json)
+- First run, with B and C at `39a218b`: [summary](scripts/results/small-benchmark-2026-12-30.md),
+  [JSON](scripts/results/small-benchmark-2026-12-30.json)
 
 An earlier `benchmark:local` attempt on a laptop short of memory was [incomplete](scripts/results/local-benchmark-2026-12-30-incomplete.txt) and supports no conclusion.
 
