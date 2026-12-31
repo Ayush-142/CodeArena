@@ -1,43 +1,27 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter } from 'next/navigation';
 import { useAuth } from '@/components/AuthProvider';
-import { useSocket } from '@/components/SocketProvider';
 import { MarkdownStatement } from '@/components/MarkdownStatement';
 import { MonacoEditorPanel } from '@/components/MonacoEditorPanel';
 import { VerdictBadge } from '@/components/VerdictBadge';
 import { CountdownTimer } from '@/components/CountdownTimer';
 import { RunConsole } from '@/components/RunConsole';
-import {
-  ApiError,
-  createSubmission,
-  getContest,
-  getRetryAfterSeconds,
-  getSubmission,
-  registerForContest,
-} from '@/lib/api';
-import type { ContestDetailResponse, ProblemDetail, SubmissionStatus, VerdictClientEvent } from '@/lib/types';
+import { ApiError, getContest, registerForContest } from '@/lib/api';
+import type { ContestDetailResponse, ProblemDetail } from '@/lib/types';
 import { useDocumentTitle } from '@/lib/useDocumentTitle';
 import { useRunOnSamples } from '@/lib/useRunOnSamples';
+import { useSubmission } from '@/lib/useSubmission';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { ErrorState } from '@/components/ui/ErrorState';
-
-const TERMINAL_STATUSES: SubmissionStatus[] = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'];
-
-interface SubmissionView {
-  status: SubmissionStatus;
-  failedTestIndex?: number;
-  execTimeMs?: number;
-}
 
 export default function ContestDetailPage() {
   const { id } = useParams<{ id: string }>();
   const pathname = usePathname();
   const router = useRouter();
   const { status: authStatus } = useAuth();
-  const socket = useSocket();
 
   const [data, setData] = useState<ContestDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,18 +30,10 @@ export default function ContestDetailPage() {
 
   const [selectedProblem, setSelectedProblem] = useState<ProblemDetail | null>(null);
   const [code, setCode] = useState('');
-  const [currentSubmissionId, setCurrentSubmissionId] = useState<string | null>(null);
-  const [submissionView, setSubmissionView] = useState<SubmissionView | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-
+  const { submission, submitting, error: submitError, submit, reset: resetSubmission } = useSubmission();
   const { run, submitting: running, error: runError, stalled: runStalled, startRun, reset: resetRun } = useRunOnSamples();
 
   useDocumentTitle(data?.contest.title ?? 'Contest');
-
-  const currentSubmissionIdRef = useRef<string | null>(null);
-  const idempotencyKeyRef = useRef<string | null>(null);
-  const oneShotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refetchContest = useCallback(() => {
     getContest(id)
@@ -72,42 +48,10 @@ export default function ContestDetailPage() {
     refetchContest();
   }, [id, refetchContest]);
 
-  const refetchSubmission = useCallback(async (submissionId: string) => {
-    if (submissionId !== currentSubmissionIdRef.current) return;
-    try {
-      const sub = await getSubmission(submissionId);
-      if (submissionId !== currentSubmissionIdRef.current) return;
-      setSubmissionView({ status: sub.status, failedTestIndex: sub.failedTestIndex, execTimeMs: sub.execTimeMs });
-      if (TERMINAL_STATUSES.includes(sub.status) && oneShotTimerRef.current) {
-        clearTimeout(oneShotTimerRef.current);
-        oneShotTimerRef.current = null;
-      }
-    } catch {
-      // Transient — the socket event or the next trigger retries.
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!socket || !currentSubmissionId) return;
-    function handleVerdict(payload: VerdictClientEvent) {
-      // REST is truth, the socket is only a notification to refetch.
-      if (payload.submissionId === currentSubmissionId) {
-        void refetchSubmission(currentSubmissionId);
-      }
-    }
-    socket.on('verdict', handleVerdict);
-    return () => {
-      socket.off('verdict', handleVerdict);
-    };
-  }, [socket, currentSubmissionId, refetchSubmission]);
-
   function selectProblem(problem: ProblemDetail) {
     setSelectedProblem(problem);
     setCode('');
-    setCurrentSubmissionId(null);
-    currentSubmissionIdRef.current = null;
-    setSubmissionView(null);
-    setSubmitError(null);
+    resetSubmission();
     resetRun();
   }
 
@@ -128,43 +72,14 @@ export default function ContestDetailPage() {
     }
   }
 
-  async function handleSubmit() {
+  function handleSubmit() {
     if (!selectedProblem) return;
     if (authStatus !== 'authenticated') {
       router.push(`/login?next=${encodeURIComponent(pathname)}`);
       return;
     }
 
-    if (idempotencyKeyRef.current === null) {
-      idempotencyKeyRef.current = crypto.randomUUID();
-    }
-    const key = idempotencyKeyRef.current;
-
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const res = await createSubmission(selectedProblem.slug, code, 'cpp', key, id);
-      currentSubmissionIdRef.current = res.id;
-      setCurrentSubmissionId(res.id);
-      setSubmissionView({ status: 'queued' });
-
-      if (oneShotTimerRef.current) clearTimeout(oneShotTimerRef.current);
-      oneShotTimerRef.current = setTimeout(() => {
-        void refetchSubmission(res.id);
-      }, 800);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'RATE_LIMITED') {
-        const seconds = getRetryAfterSeconds(err);
-        setSubmitError(`rate limited, try again in ${seconds ?? '?'}s`);
-      } else if (err instanceof ApiError) {
-        setSubmitError(err.message);
-      } else {
-        setSubmitError('Submission failed');
-      }
-    } finally {
-      idempotencyKeyRef.current = null;
-      setSubmitting(false);
-    }
+    void submit(selectedProblem.slug, code, id);
   }
 
   function handleRun() {
@@ -262,11 +177,11 @@ export default function ContestDetailPage() {
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <div className="panel flex flex-col gap-2 p-4">
                   <div className="flex items-center justify-end">
-                    {submissionView ? (
+                    {submission ? (
                       <VerdictBadge
-                        status={submissionView.status}
-                        failedTestIndex={submissionView.failedTestIndex}
-                        execTimeMs={submissionView.execTimeMs}
+                        status={submission.status}
+                        failedTestIndex={submission.failedTestIndex}
+                        execTimeMs={submission.execTimeMs}
                       />
                     ) : null}
                   </div>

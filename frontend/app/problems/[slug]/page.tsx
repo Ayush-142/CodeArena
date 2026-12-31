@@ -1,9 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useParams, usePathname, useRouter } from 'next/navigation';
 import { useAuth } from '@/components/AuthProvider';
-import { useSocket } from '@/components/SocketProvider';
 import { MarkdownStatement } from '@/components/MarkdownStatement';
 import { MonacoEditorPanel } from '@/components/MonacoEditorPanel';
 import { VerdictBadge } from '@/components/VerdictBadge';
@@ -11,14 +10,14 @@ import { HintPanel } from '@/components/HintPanel';
 import { SubmissionHistory } from '@/components/SubmissionHistory';
 import { ResizableSplit } from '@/components/ResizableSplit';
 import { RunConsole } from '@/components/RunConsole';
-import { ApiError, createSubmission, getProblem, getRetryAfterSeconds, getSubmission } from '@/lib/api';
-import type { ProblemDetail, SubmissionStatus, VerdictClientEvent } from '@/lib/types';
+import { getProblem } from '@/lib/api';
+import type { ProblemDetail, SubmissionStatus } from '@/lib/types';
 import { useDocumentTitle } from '@/lib/useDocumentTitle';
 import { useRunOnSamples } from '@/lib/useRunOnSamples';
+import { useSubmission } from '@/lib/useSubmission';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { ErrorState } from '@/components/ui/ErrorState';
 
-const TERMINAL_STATUSES: SubmissionStatus[] = ['AC', 'WA', 'TLE', 'MLE', 'RE', 'CE', 'JE'];
 // Mirrors api/src/routes/hints.ts ELIGIBLE_VERDICTS exactly — hints unlock only for
 // these; CE is a different failure class (nothing ran) and stays out of scope.
 const HINT_ELIGIBLE_STATUSES: SubmissionStatus[] = ['WA', 'TLE', 'RE', 'MLE'];
@@ -30,12 +29,6 @@ const DIFFICULTY_LABELS: Record<ProblemDetail['difficulty'], string> = {
   medium: '🏆',
   hard: '🔥',
 };
-
-interface SubmissionView {
-  status: SubmissionStatus;
-  failedTestIndex?: number;
-  execTimeMs?: number;
-}
 
 function TabButton({
   active,
@@ -63,28 +56,27 @@ export default function ProblemSolvingPage() {
   const pathname = usePathname();
   const router = useRouter();
   const { status: authStatus } = useAuth();
-  const socket = useSocket();
 
   const [problem, setProblem] = useState<ProblemDetail | null>(null);
   const [problemError, setProblemError] = useState<string | null>(null);
   const [code, setCode] = useState('');
 
-  const [currentSubmissionId, setCurrentSubmissionId] = useState<string | null>(null);
-  const [submissionView, setSubmissionView] = useState<SubmissionView | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const [leftTab, setLeftTab] = useState<LeftTab>('description');
 
+  const {
+    submission,
+    submitting,
+    error: submitError,
+    submit,
+    reset: resetSubmission,
+  } = useSubmission((status) => {
+    setHistoryRefreshKey((k) => k + 1);
+    if (status === 'AC') setProblem((p) => (p ? { ...p, solved: true } : p));
+  });
   const { run, submitting: running, error: runError, stalled: runStalled, startRun } = useRunOnSamples();
 
   useDocumentTitle(problem?.title ?? 'Problem');
-
-  // Mirrors currentSubmissionId for use inside async callbacks/timers, which otherwise close
-  // over a stale value from whichever render scheduled them.
-  const currentSubmissionIdRef = useRef<string | null>(null);
-  const idempotencyKeyRef = useRef<string | null>(null);
-  const oneShotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Fetch the problem on mount/slug change, and reset per-page submission tracking — this
   // page never persists "current submission" across navigations; the history section (below)
@@ -92,55 +84,13 @@ export default function ProblemSolvingPage() {
   useEffect(() => {
     setProblem(null);
     setProblemError(null);
-    setCurrentSubmissionId(null);
-    currentSubmissionIdRef.current = null;
-    setSubmissionView(null);
-    setSubmitError(null);
+    resetSubmission();
     setLeftTab('description');
 
     getProblem(slug)
       .then(setProblem)
       .catch(() => setProblemError('Failed to load problem'));
-  }, [slug]);
-
-  const refetchSubmission = useCallback(async (id: string) => {
-    if (id !== currentSubmissionIdRef.current) return; // stale — a newer submission is tracked
-    try {
-      const data = await getSubmission(id);
-      if (id !== currentSubmissionIdRef.current) return; // stale after the await too
-      setSubmissionView({ status: data.status, failedTestIndex: data.failedTestIndex, execTimeMs: data.execTimeMs });
-      if (TERMINAL_STATUSES.includes(data.status)) {
-        setHistoryRefreshKey((k) => k + 1);
-        if (data.status === 'AC') {
-          setProblem((p) => (p ? { ...p, solved: true } : p));
-        }
-        if (oneShotTimerRef.current) {
-          clearTimeout(oneShotTimerRef.current);
-          oneShotTimerRef.current = null;
-        }
-      }
-    } catch {
-      // Transient fetch failure — the socket event or the next trigger will retry; no need
-      // to surface an error over what may still be a perfectly healthy in-flight submission.
-    }
-  }, []);
-
-  // Re-subscribes whenever the tracked submission changes, so navigating away (or submitting
-  // again) detaches the old listener before a new one can be misattributed.
-  useEffect(() => {
-    if (!socket || !currentSubmissionId) return;
-    function handleVerdict(payload: VerdictClientEvent) {
-      // REST is truth, the socket is only a notification to refetch — never render
-      // payload.verdict directly.
-      if (payload.submissionId === currentSubmissionId) {
-        void refetchSubmission(currentSubmissionId);
-      }
-    }
-    socket.on('verdict', handleVerdict);
-    return () => {
-      socket.off('verdict', handleVerdict);
-    };
-  }, [socket, currentSubmissionId, refetchSubmission]);
+  }, [slug, resetSubmission]);
 
   async function handleSubmit() {
     if (authStatus !== 'authenticated') {
@@ -148,40 +98,7 @@ export default function ProblemSolvingPage() {
       return;
     }
 
-    // Stable key across a rapid double-click: set synchronously before any await, so a
-    // second click firing before this request settles reuses the same key rather than
-    // minting a fresh one — see plan's decision 1 for why this matters.
-    if (idempotencyKeyRef.current === null) {
-      idempotencyKeyRef.current = crypto.randomUUID();
-    }
-    const key = idempotencyKeyRef.current;
-
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const res = await createSubmission(slug, code, 'cpp', key);
-      currentSubmissionIdRef.current = res.id;
-      setCurrentSubmissionId(res.id);
-      setSubmissionView({ status: 'queued' });
-      setLeftTab('submissions');
-
-      if (oneShotTimerRef.current) clearTimeout(oneShotTimerRef.current);
-      oneShotTimerRef.current = setTimeout(() => {
-        void refetchSubmission(res.id);
-      }, 800);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'RATE_LIMITED') {
-        const seconds = getRetryAfterSeconds(err);
-        setSubmitError(`rate limited, try again in ${seconds ?? '?'}s`);
-      } else if (err instanceof ApiError) {
-        setSubmitError(err.message);
-      } else {
-        setSubmitError('Submission failed');
-      }
-    } finally {
-      idempotencyKeyRef.current = null;
-      setSubmitting(false);
-    }
+    if (await submit(slug, code)) setLeftTab('submissions');
   }
 
   function handleRun() {
@@ -249,11 +166,11 @@ export default function ProblemSolvingPage() {
                   Submissions
                 </TabButton>
               </div>
-              {submissionView ? (
+              {submission ? (
                 <VerdictBadge
-                  status={submissionView.status}
-                  failedTestIndex={submissionView.failedTestIndex}
-                  execTimeMs={submissionView.execTimeMs}
+                  status={submission.status}
+                  failedTestIndex={submission.failedTestIndex}
+                  execTimeMs={submission.execTimeMs}
                 />
               ) : null}
             </div>
@@ -302,8 +219,8 @@ export default function ProblemSolvingPage() {
               {submitError ? <ErrorState message={submitError} /> : null}
             </div>
 
-            {submissionView && currentSubmissionId && HINT_ELIGIBLE_STATUSES.includes(submissionView.status) ? (
-              <HintPanel submissionId={currentSubmissionId} problemSlug={slug} />
+            {submission && HINT_ELIGIBLE_STATUSES.includes(submission.status) ? (
+              <HintPanel submissionId={submission.id} problemSlug={slug} />
             ) : null}
           </div>
         }
